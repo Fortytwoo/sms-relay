@@ -24,6 +24,18 @@ const elements = {
   mailForm: document.querySelector("#mail-form"),
   mailSave: document.querySelector("#mail-save"),
   mailCancel: document.querySelector("#mail-cancel"),
+  mailBack: document.querySelector("#mail-back"),
+  mailReload: document.querySelector("#mail-reload"),
+  mailHeadingActions: document.querySelector("#mail-heading-actions"),
+  mailSaveOnly: document.querySelector("#mail-save-only"),
+  mailProvider: document.querySelector("#mail-provider"),
+  mailHostField: document.querySelector("#mail-host-field"),
+  mailPasswordToggle: document.querySelector("#mail-password-toggle"),
+  mailPasswordHint: document.querySelector("#mail-password-hint"),
+  mailDefaultsHint: document.querySelector("#mail-defaults-hint"),
+  mailAdvanced: document.querySelector("#mail-advanced"),
+  mailAdvancedHint: document.querySelector("#mail-advanced-hint"),
+  mailHistoryWarning: document.querySelector("#mail-history-warning"),
   mailFormError: document.querySelector("#mail-form-error"),
   mailSettingsNotice: document.querySelector("#mail-settings-notice"),
   mainNav: document.querySelector("#main-nav"),
@@ -130,6 +142,15 @@ function showLogin(message = "") {
   state.user = null;
   state.messages = [];
   state.selectedId = null;
+  closeMailEditor(false);
+  mailState.accounts = [];
+  mailState.testResults.clear();
+  mailState.loadVersion += 1;
+  mailState.loading = false;
+  mailState.loadFailed = false;
+  elements.mailAccountList.setAttribute("aria-busy", "false");
+  elements.mailAccountList.replaceChildren();
+  mailNotice();
   elements.messageList.replaceChildren();
   elements.detailContent.textContent = "";
   elements.detailSubject.textContent = "";
@@ -162,11 +183,14 @@ function showInbox(user) {
   if (!state.messages.length) fetchMessages();
 }
 
-const mailState = { accounts: [], editingId: null };
+const mailState = { accounts: [], editingId: null, dirty: false, busy: false, loading: false, loadFailed: false,
+  loadVersion: 0, testResults: new Map() };
 
-function mailNotice(message = "") {
+function mailNotice(message = "", kind = "info") {
   elements.mailSettingsNotice.textContent = message;
   elements.mailSettingsNotice.hidden = !message;
+  elements.mailSettingsNotice.classList.toggle("is-error", kind === "error");
+  elements.mailSettingsNotice.classList.toggle("is-success", kind === "success");
 }
 
 function mailError(message = "") {
@@ -175,7 +199,9 @@ function mailError(message = "") {
 }
 
 function showMailSettings() {
+  if (!elements.mailSettingsView.hidden) return;
   stopAutoRefresh();
+  document.body.classList.remove("detail-open");
   elements.inboxView.hidden = true;
   elements.mailSettingsView.hidden = false;
   elements.inboxNav.classList.remove("is-active");
@@ -184,6 +210,7 @@ function showMailSettings() {
 }
 
 async function mailRequest(path, options = {}) {
+  const user = state.user;
   const response = await fetch(relativeUrl(path), { cache: "no-store", ...options });
   let body = {};
   try { body = await response.json(); } catch { /* Keep a generic error below. */ }
@@ -191,16 +218,57 @@ async function mailRequest(path, options = {}) {
     showLogin("登录已过期，请重新通过统一认证登录");
     throw new Error("unauthorized");
   }
+  if (!state.user || state.user !== user) throw new Error("unauthorized");
   if (!response.ok) throw new Error(body.error || `http_${response.status}`);
   return body;
+}
+
+function mailboxReason(error) {
+  return {
+    invalid_mailbox: "请检查邮箱地址、服务器、端口与密码，邮箱地址不能重复。",
+    mailbox_id_cannot_change: "邮箱标识不能修改，请重新打开配置。",
+    mailbox_save_failed: "服务端未能保存配置，请稍后重试。",
+    invalid_origin: "页面来源校验失败，请重新打开应用后重试。",
+    authorization_service_unavailable: "授权服务暂时不可用，请稍后重试。",
+    not_found: "邮箱配置已不存在，请刷新列表。",
+    smtp_not_configured: "请在高级设置中填写发信服务器。",
+    mailbox_auth_failed: "邮箱拒绝登录，请确认已开启 IMAP，并检查客户端专用密码。",
+    imap_test_failed: "无法连接或读取收件箱，请检查收信服务器、端口和文件夹。",
+    smtp_test_failed: "发信失败，请检查 SMTP 服务器、端口和发信凭据。",
+  }[error.message] || "服务暂时不可用，请稍后重试。";
+}
+
+function setMailBusy(busy) {
+  mailState.busy = busy;
+  elements.mailEditor.setAttribute("aria-busy", String(busy));
+  document.querySelectorAll("#mail-form input, #mail-form select, #mail-form button, #mail-account-list button, #mail-back, #mail-add")
+    .forEach((control) => { control.disabled = busy; });
+  elements.mailProvider.disabled = busy;
+  elements.mailReload.disabled = busy || mailState.loading;
+}
+
+function mailButton(label, action) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "secondary-button";
+  button.textContent = label;
+  button.disabled = mailState.busy;
+  button.addEventListener("click", action);
+  return button;
 }
 
 function renderMailAccounts() {
   elements.mailAccountList.replaceChildren();
   if (!mailState.accounts.length) {
-    const empty = document.createElement("p");
+    const empty = document.createElement("div");
     empty.className = "mail-empty";
-    empty.textContent = "尚未配置邮箱。点击“添加邮箱”开始。";
+    const title = document.createElement("strong");
+    title.textContent = mailState.loading ? "正在读取邮箱配置…" : mailState.loadFailed ? "邮箱列表暂时不可用" : "接入你的第一个邮箱";
+    const hint = document.createElement("p");
+    hint.textContent = mailState.loadFailed ? "无法确认已有配置，请刷新重试。" : "腾讯企业邮箱只需填写邮箱地址和密码，服务器参数已自动设置。";
+    empty.append(title, hint);
+    if (!mailState.loading) empty.append(mailState.loadFailed
+      ? mailButton("重新加载", () => loadMailAccounts()) : mailButton("添加邮箱", () => openMailEditor()));
     elements.mailAccountList.append(empty);
     return;
   }
@@ -211,11 +279,13 @@ function renderMailAccounts() {
     heading.className = "mail-account-heading";
     const title = document.createElement("strong");
     title.textContent = account.address;
-    const id = document.createElement("span");
-    id.textContent = account.id;
-    heading.append(title, id);
+    const status = document.createElement("span");
+    status.className = `mail-status-label${account.last_error ? " is-error" : account.last_success_at ? " is-success" : ""}`;
+    status.textContent = account.last_error ? "需要处理" : account.last_success_at ? "同步正常" : "等待同步";
+    heading.append(title, status);
     const detail = document.createElement("p");
-    detail.textContent = `IMAP ${account.host}:${account.port} · SMTP ${account.smtp_host ? `${account.smtp_host}:${account.smtp_port}` : "未配置"}`;
+    detail.className = "mail-account-meta";
+    detail.textContent = `${account.host === "imap.exmail.qq.com" ? "腾讯企业邮箱" : "自定义邮箱"} · ${account.host} · ${account.folder}`;
     const sync = document.createElement("p");
     sync.className = "mail-account-status";
     if (account.last_error === "mailbox_auth_failed") {
@@ -233,36 +303,111 @@ function renderMailAccounts() {
     if (account.last_error && account.next_retry_at * 1000 > Date.now()) {
       sync.textContent += ` · 将于 ${new Date(account.next_retry_at * 1000).toLocaleTimeString("zh-CN")} 自动重试`;
     }
+    const test = document.createElement("p");
+    test.className = "mail-test-result";
+    test.setAttribute("role", "status");
+    const result = mailState.testResults.get(account.id);
+    test.hidden = !result;
+    if (result) {
+      test.textContent = result.message;
+      test.classList.toggle("is-error", !result.ok);
+    }
     const actions = document.createElement("div");
     actions.className = "mail-account-actions";
-    for (const [label, action] of [["编辑", "edit"], ["测试收信", "receive"], ["测试发信", "send"], ["删除", "delete"]]) {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "secondary-button";
-      button.textContent = label;
-      button.addEventListener("click", () => mailAction(account, action, button));
-      actions.append(button);
-    }
-    card.append(heading, detail, sync, actions);
+    actions.append(mailButton("编辑配置", () => openMailEditor(account)),
+      mailButton("测试收信", () => mailAction(account, "receive")));
+    const more = document.createElement("details");
+    more.className = "mail-account-more";
+    const summary = document.createElement("summary");
+    summary.textContent = "更多操作";
+    const moreActions = document.createElement("div");
+    moreActions.className = "mail-more-actions";
+    const send = mailButton("发送测试邮件", () => mailAction(account, "send"));
+    const remove = mailButton("删除邮箱", () => mailAction(account, "delete"));
+    remove.classList.add("mail-delete");
+    moreActions.append(send, remove);
+    more.append(summary, moreActions);
+    actions.append(more);
+    card.append(heading, detail, sync, test, actions);
     elements.mailAccountList.append(card);
   }
 }
 
-async function loadMailAccounts() {
+async function loadMailAccounts({ clearNotice = true } = {}) {
+  const version = ++mailState.loadVersion;
+  mailState.loading = true;
+  mailState.loadFailed = false;
+  elements.mailReload.disabled = true;
+  elements.mailAccountList.setAttribute("aria-busy", "true");
+  if (clearNotice) mailNotice();
+  if (!mailState.accounts.length) renderMailAccounts();
   try {
     const body = await mailRequest("v1/mailboxes/config");
+    if (version !== mailState.loadVersion) return false;
     mailState.accounts = body.mailboxes || [];
+    mailState.loading = false;
     renderMailAccounts();
-    mailNotice();
+    return true;
   } catch (error) {
-    if (error.message !== "unauthorized") mailNotice("邮箱配置读取失败，请稍后重试");
+    if (version === mailState.loadVersion && error.message !== "unauthorized") {
+      mailState.loading = false;
+      mailState.loadFailed = true;
+      renderMailAccounts();
+      mailNotice("邮箱配置读取失败，请点击“刷新状态”重试。", "error");
+    }
+    return false;
+  } finally {
+    if (version === mailState.loadVersion) {
+      mailState.loading = false;
+      elements.mailReload.disabled = mailState.busy;
+      elements.mailAccountList.setAttribute("aria-busy", "false");
+    }
   }
 }
 
+function confirmMailDiscard() {
+  return !mailState.dirty || window.confirm("配置尚未保存，确定放弃修改？");
+}
+
+function closeMailEditor(restoreFocus = true) {
+  elements.mailEditor.hidden = true;
+  elements.mailAccountList.hidden = false;
+  elements.mailAdd.hidden = false;
+  elements.mailReload.hidden = false;
+  elements.mailHeadingActions.hidden = false;
+  elements.mailSettingsView.scrollTop = 0;
+  elements.mailForm.reset();
+  elements.mailForm.elements.password.type = "password";
+  mailState.editingId = null;
+  mailState.dirty = false;
+  mailError();
+  if (restoreFocus) elements.mailAdd.focus();
+}
+
+function updateMailProvider({ resetServer = false } = {}) {
+  const custom = elements.mailProvider.value === "custom";
+  const fields = elements.mailForm.elements;
+  elements.mailHostField.hidden = !custom;
+  if (resetServer) {
+    fields.host.value = custom ? "" : "imap.exmail.qq.com";
+    fields.smtp_host.value = "";
+  }
+  fields.smtp_host.placeholder = custom ? "仅在需要测试发信时填写" : "自动使用 smtp.exmail.qq.com";
+  elements.mailDefaultsHint.textContent = custom
+    ? "填入服务商提供的 IMAP 服务器，使用 TLS 安全连接。默认只接收新增邮件。"
+    : "已自动设置腾讯企业邮箱服务器。默认只接收接入后的新邮件。";
+}
+
+function updateMailHistoryWarning() {
+  elements.mailHistoryWarning.hidden = elements.mailForm.elements.start_from.value !== "all";
+}
+
 function openMailEditor(account = null) {
+  if (mailState.busy || !confirmMailDiscard()) return;
   mailState.editingId = account?.id || null;
   elements.mailForm.reset();
-  elements.mailForm.elements.id.disabled = !!account;
+  const fields = elements.mailForm.elements;
+  fields.id.value = account?.id || `mail-${crypto.randomUUID()}`;
   if (account) {
     for (const [name, value] of Object.entries(account)) {
       if (elements.mailForm.elements[name] && name !== "password" && name !== "smtp_password") {
@@ -270,43 +415,75 @@ function openMailEditor(account = null) {
       }
     }
   }
-  elements.mailEditorTitle.textContent = account ? `编辑 ${account.address}` : "添加邮箱";
+  elements.mailProvider.value = account && account.host !== "imap.exmail.qq.com" ? "custom" : "exmail";
+  fields.password.required = !account?.password_set;
+  fields.password.type = "password";
+  fields.password.placeholder = account?.password_set ? "已设置，留空沿用现有密码" : "输入邮箱密码或客户端专用密码";
+  elements.mailPasswordToggle.textContent = "显示";
+  elements.mailPasswordToggle.setAttribute("aria-label", "显示密码");
+  elements.mailPasswordToggle.setAttribute("aria-pressed", "false");
+  elements.mailPasswordHint.textContent = account?.password_set
+    ? "密码已安全保存。需要更换时填写新密码，留空沿用原值。"
+    : "已开启安全登录的邮箱，请使用客户端专用密码，并确认已开启 IMAP。";
+  elements.mailAdvanced.open = false;
+  const customized = account && (account.port !== 993 || account.folder !== "INBOX"
+    || account.username !== account.address || account.start_from !== "latest"
+    || account.smtp_port !== 465 || account.smtp_security !== "ssl" || account.smtp_username
+    || account.smtp_password_set || (account.smtp_host && account.smtp_host !== "smtp.exmail.qq.com"));
+  elements.mailAdvancedHint.textContent = customized ? "已有自定义参数，已保留" : "端口、收件文件夹与发信参数，通常无需修改";
+  updateMailProvider();
+  updateMailHistoryWarning();
+  elements.mailEditorTitle.textContent = account ? "编辑邮箱" : "添加邮箱";
   elements.mailEditor.hidden = false;
+  elements.mailAccountList.hidden = true;
+  elements.mailAdd.hidden = true;
+  elements.mailReload.hidden = true;
+  elements.mailHeadingActions.hidden = true;
+  elements.mailSettingsView.scrollTop = 0;
+  mailState.dirty = false;
+  mailNotice();
   mailError();
-  elements.mailEditor.scrollIntoView({ behavior: "smooth", block: "start" });
+  fields.address.focus({ preventScroll: true });
+  elements.mailSettingsView.scrollIntoView({ block: "start" });
 }
 
-async function mailAction(account, action, button) {
-  if (action === "edit") { openMailEditor(account); return; }
+async function mailAction(account, action) {
+  if (mailState.busy) return;
   if (action === "delete" && !window.confirm(`确定删除 ${account.address} 的邮箱配置？已接收邮件仍会保留。`)) return;
-  button.disabled = true;
+  if (action === "send" && !window.confirm(`将向 ${account.address} 发送一封测试邮件，是否继续？`)) return;
+  setMailBusy(true);
   mailNotice(action === "receive" ? "正在测试收信…" : action === "send" ? "正在发送测试邮件…" : "正在删除…");
   try {
     const base = `v1/mailboxes/config/${encodeURIComponent(account.id)}`;
     if (action === "delete") {
       await mailRequest(base, { method: "DELETE" });
-      if (mailState.editingId === account.id) elements.mailEditor.hidden = true;
-      await loadMailAccounts();
-      mailNotice("邮箱配置已删除");
+      mailState.loadVersion += 1;
+      mailState.loading = false;
+      mailState.testResults.delete(account.id);
+      mailState.accounts = mailState.accounts.filter((item) => item.id !== account.id);
+      renderMailAccounts();
+      mailNotice("邮箱配置已删除，已接收邮件仍保留。", "success");
     } else {
       await mailRequest(`${base}/test/${action}`, { method: "POST" });
-      mailNotice(action === "receive" ? "收信测试成功：已只读检查收件箱" : "发信测试成功：测试邮件已发往本邮箱");
+      const message = action === "receive" ? "收信测试通过，已只读检查收件箱。" : "发信服务器已接受测试邮件，请在邮箱中确认送达。";
+      mailState.testResults.set(account.id, { ok: true, message });
+      renderMailAccounts();
+      mailNotice(`${account.address}：${message}`, "success");
     }
   } catch (error) {
     if (error.message !== "unauthorized") {
-      const reason = {
-        smtp_not_configured: "请先填写 SMTP 主机",
-        mailbox_auth_failed: "IMAP 登录被拒绝，请核对客户端访问权限和客户端专用密码",
-        imap_test_failed: "IMAP 连接或收件箱读取失败",
-        smtp_test_failed: "SMTP 连接、登录或发送失败",
-      }[error.message] || error.message;
-      mailNotice(`${action === "delete" ? "删除" : "连通性测试"}失败：${reason}`);
+      const message = `${action === "delete" ? "删除" : action === "receive" ? "收信测试" : "发信测试"}失败：${mailboxReason(error)}`;
+      if (action !== "delete") mailState.testResults.set(account.id, { ok: false, message });
+      renderMailAccounts();
+      mailNotice(`${account.address}：${message}`, "error");
     }
-  } finally { button.disabled = false; }
+  } finally { setMailBusy(false); }
 }
 
 elements.mailSettingsNav.addEventListener("click", showMailSettings);
 elements.inboxNav.addEventListener("click", () => {
+  if (mailState.busy || !confirmMailDiscard()) return;
+  closeMailEditor(false);
   elements.mailSettingsView.hidden = true;
   elements.inboxView.hidden = false;
   elements.mailSettingsNav.classList.remove("is-active");
@@ -315,25 +492,90 @@ elements.inboxNav.addEventListener("click", () => {
   fetchMessages({ quiet: true });
 });
 elements.mailAdd.addEventListener("click", () => openMailEditor());
-elements.mailCancel.addEventListener("click", () => { elements.mailEditor.hidden = true; mailError(); });
+elements.mailReload.addEventListener("click", () => loadMailAccounts());
+for (const button of [elements.mailCancel, elements.mailBack]) {
+  button.addEventListener("click", () => {
+    if (!mailState.busy && confirmMailDiscard()) closeMailEditor();
+  });
+}
+elements.mailForm.addEventListener("input", () => { mailState.dirty = true; });
+elements.mailProvider.addEventListener("change", () => updateMailProvider({ resetServer: true }));
+elements.mailForm.elements.start_from.addEventListener("change", updateMailHistoryWarning);
+elements.mailForm.addEventListener("invalid", (event) => {
+  if (elements.mailAdvanced.contains(event.target)) elements.mailAdvanced.open = true;
+}, true);
+elements.mailPasswordToggle.addEventListener("click", () => {
+  const show = elements.mailForm.elements.password.type === "password";
+  elements.mailForm.elements.password.type = show ? "text" : "password";
+  elements.mailPasswordToggle.textContent = show ? "隐藏" : "显示";
+  elements.mailPasswordToggle.setAttribute("aria-label", show ? "隐藏密码" : "显示密码");
+  elements.mailPasswordToggle.setAttribute("aria-pressed", String(show));
+});
+window.addEventListener("beforeunload", (event) => {
+  if (!mailState.dirty && !mailState.busy) return;
+  event.preventDefault();
+  event.returnValue = "";
+});
 elements.mailForm.addEventListener("submit", async (event) => {
   event.preventDefault();
+  if (mailState.busy) return;
   mailError();
   const data = Object.fromEntries(new FormData(elements.mailForm));
   data.id = mailState.editingId || data.id;
   data.port = Number(data.port);
   data.smtp_port = Number(data.smtp_port);
-  elements.mailSave.disabled = true;
+  for (const name of ["address", "host", "smtp_host"]) data[name] = data[name].trim();
+  if (mailState.accounts.some((account) => account.id !== mailState.editingId && account.address === data.address)) {
+    mailError("此邮箱已添加，请返回列表编辑现有配置。");
+    elements.mailForm.elements.address.focus();
+    return;
+  }
+  const testReceive = event.submitter !== elements.mailSaveOnly;
+  setMailBusy(true);
+  elements.mailSave.textContent = "正在保存…";
+  let saved = false;
   try {
     const path = mailState.editingId ? `v1/mailboxes/config/${encodeURIComponent(mailState.editingId)}` : "v1/mailboxes/config";
-    await mailRequest(path, { method: mailState.editingId ? "PUT" : "POST",
+    const body = await mailRequest(path, { method: mailState.editingId ? "PUT" : "POST",
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) });
-    elements.mailEditor.hidden = true;
-    await loadMailAccounts();
-    mailNotice("邮箱配置已保存，收信线程已更新");
+    saved = true;
+    mailState.loadVersion += 1;
+    mailState.loading = false;
+    mailState.editingId = data.id;
+    mailState.accounts = body.mailboxes || [];
+    mailState.testResults.delete(data.id);
+    mailState.dirty = false;
+    elements.mailForm.elements.password.value = "";
+    elements.mailForm.elements.password.required = false;
+    elements.mailForm.elements.password.placeholder = "已设置，留空沿用现有密码";
+    elements.mailForm.elements.smtp_password.value = "";
+    if (testReceive) {
+      elements.mailSave.textContent = "正在测试收信…";
+      await mailRequest(`v1/mailboxes/config/${encodeURIComponent(data.id)}/test/receive`, { method: "POST" });
+      mailState.testResults.set(data.id, { ok: true, message: "收信测试通过，已只读检查收件箱。" });
+    }
+    closeMailEditor(false);
+    const refreshed = await loadMailAccounts({ clearNotice: false });
+    if (refreshed) mailNotice(testReceive ? "配置已保存，收信测试通过。新邮件将自动同步到收件箱。"
+      : "配置已保存，尚未测试连接。可在列表中点击“测试收信”。", "success");
+    else if (state.user) mailNotice(`配置已保存${testReceive ? "，收信测试通过" : "，尚未测试连接"}。同步状态读取失败，请刷新状态重试。`, "error");
+    if (state.user) elements.mailAdd.focus();
   } catch (error) {
-    if (error.message !== "unauthorized") mailError(`保存失败：${error.message}`);
-  } finally { elements.mailSave.disabled = false; }
+    if (error.message !== "unauthorized") {
+      const message = `${saved ? "配置已保存，但收信测试失败" : "配置未保存"}：${mailboxReason(error)}`;
+      if (saved) {
+        mailState.testResults.set(data.id, { ok: false, message });
+        renderMailAccounts();
+        elements.mailEditorTitle.textContent = "编辑邮箱";
+        elements.mailPasswordHint.textContent = "配置已保存。请检查客户端专用密码，填写新密码后再次保存并测试。";
+      }
+      mailError(message);
+      elements.mailFormError.scrollIntoView({ block: "nearest" });
+    }
+  } finally {
+    elements.mailSave.textContent = "保存并测试收信";
+    setMailBusy(false);
+  }
 });
 
 function normalizeDate(value) {

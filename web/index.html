@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="light">
   <meta name="theme-color" content="#ffffff">
   <title>短信中转</title>
-  <link rel="stylesheet" href="assets/app.css?v=1.5.2">
+  <link rel="stylesheet" href="assets/app.css?v=1.6.0">
 </head>
 <body class="is-auth-view">
   <div class="site-shell">
@@ -211,32 +211,53 @@
     <main class="mail-settings-view" id="mail-settings-view" hidden>
       <div class="mail-settings-shell">
         <div class="mail-settings-heading">
-          <div><h1>邮箱配置</h1><p>管理收信邮箱，并分别测试 IMAP 收信和 SMTP 发信。</p></div>
-          <button class="secondary-button" id="mail-add" type="button">添加邮箱</button>
+          <div><h1>邮箱配置</h1><p>接入邮箱，自动接收邮件与验证码。</p></div>
+          <div class="mail-heading-actions" id="mail-heading-actions"><button class="secondary-button" id="mail-reload" type="button">刷新状态</button><button class="primary-button" id="mail-add" type="button">添加邮箱</button></div>
         </div>
         <p class="mail-settings-notice" id="mail-settings-notice" role="status" hidden></p>
-        <div class="mail-account-list" id="mail-account-list"></div>
+        <div class="mail-account-list" id="mail-account-list" aria-live="polite"></div>
         <section class="mail-editor" id="mail-editor" aria-labelledby="mail-editor-title" hidden>
+          <button class="mail-back secondary-button" id="mail-back" type="button">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"></path></svg>返回邮箱列表
+          </button>
           <h2 id="mail-editor-title">添加邮箱</h2>
+          <p class="mail-editor-intro">填入邮箱地址和密码，即可开始接收新邮件。</p>
+          <p class="form-error" id="mail-form-error" role="alert" hidden></p>
           <form id="mail-form">
-            <div class="mail-form-grid">
-              <label>标识 ID<input name="id" required maxlength="64" pattern="[A-Za-z0-9_-]+" autocomplete="off"></label>
-              <label>邮箱地址<input name="address" type="email" required maxlength="320" autocomplete="off"></label>
-              <label>IMAP 主机<input name="host" required value="imap.exmail.qq.com" autocomplete="off"></label>
-              <label>IMAP 端口<input name="port" type="number" min="1" max="65535" required value="993"></label>
-              <label>IMAP 用户名<input name="username" placeholder="默认使用邮箱地址" autocomplete="off"></label>
-              <label>邮箱密码 / 客户端密码<input name="password" type="password" autocomplete="new-password" placeholder="编辑时留空表示不更换"></label>
-              <label>收件文件夹<input name="folder" required value="INBOX"></label>
-              <label>首次同步<select name="start_from"><option value="latest">仅接收新增邮件</option><option value="all">读取历史邮件并可能通知</option></select></label>
-              <label>SMTP 主机<input name="smtp_host" placeholder="腾讯企业邮自动使用 smtp.exmail.qq.com" autocomplete="off"></label>
-              <label>SMTP 端口<input name="smtp_port" type="number" min="1" max="65535" required value="465"></label>
-              <label>SMTP 安全连接<select name="smtp_security"><option value="ssl">SSL/TLS</option><option value="starttls">STARTTLS</option></select></label>
-              <label>SMTP 用户名<input name="smtp_username" placeholder="默认使用 IMAP 用户名" autocomplete="off"></label>
-              <label>SMTP 密码<input name="smtp_password" type="password" autocomplete="new-password" placeholder="默认使用邮箱密码；编辑时留空不更换"></label>
+            <input name="id" type="hidden">
+            <div class="mail-form-grid mail-basic-fields">
+              <label for="mail-provider">邮箱类型<select id="mail-provider"><option value="exmail">腾讯企业邮箱</option><option value="custom">其他邮箱 / 自定义服务器</option></select></label>
+              <label for="mail-address">邮箱地址<input id="mail-address" name="address" type="email" required maxlength="320" placeholder="name@company.com" autocomplete="off" spellcheck="false"></label>
+              <label id="mail-host-field" for="mail-host" hidden>收信服务器（IMAP）<input id="mail-host" name="host" required value="imap.exmail.qq.com" placeholder="如 imap.company.com" autocomplete="off" spellcheck="false"></label>
+              <div class="mail-password-field">
+                <label for="mail-password">邮箱密码 / 客户端专用密码</label>
+                <div class="mail-password-input"><input id="mail-password" name="password" type="password" required autocomplete="new-password" aria-describedby="mail-password-hint"><button id="mail-password-toggle" type="button" aria-label="显示密码" aria-pressed="false">显示</button></div>
+                <p class="mail-field-hint" id="mail-password-hint">已开启安全登录的邮箱，请使用客户端专用密码，并确认已开启 IMAP。</p>
+              </div>
             </div>
-            <p class="mail-form-hint">凭据仅保存在服务端。发信测试会向此邮箱发送一封测试邮件。</p>
-            <p class="form-error" id="mail-form-error" role="alert" hidden></p>
-            <div class="mail-form-actions"><button class="primary-button" id="mail-save" type="submit">保存配置</button><button class="secondary-button" id="mail-cancel" type="button">取消</button></div>
+            <p class="mail-defaults-hint" id="mail-defaults-hint">已自动设置腾讯企业邮箱服务器。默认只接收接入后的新邮件。</p>
+            <div class="mail-form-actions"><button class="primary-button" id="mail-save" type="submit" value="test">保存并测试收信</button><button class="secondary-button" id="mail-save-only" type="submit" value="save">仅保存</button><button class="secondary-button" id="mail-cancel" type="button">取消</button></div>
+            <details class="mail-advanced" id="mail-advanced">
+              <summary>高级设置<span id="mail-advanced-hint">端口、收件文件夹与发信参数，通常无需修改</span></summary>
+              <h3>收信设置</h3>
+              <div class="mail-form-grid">
+                <label>收信用户名<input name="username" placeholder="默认使用邮箱地址" autocomplete="off" spellcheck="false"></label>
+                <label>IMAP 端口<input name="port" type="number" min="1" max="65535" required value="993"></label>
+                <label>收件文件夹<input name="folder" required value="INBOX"></label>
+                <label>首次同步范围<select name="start_from"><option value="latest">仅接收新增邮件（推荐）</option><option value="all">包含历史邮件</option></select></label>
+              </div>
+              <p class="mail-history-warning" id="mail-history-warning" role="status" hidden>首次连接此收信配置时会读取历史邮件，历史验证码也可能触发飞书通知。</p>
+              <h3>发信测试设置（可选）</h3>
+              <p class="mail-field-hint">接收邮件无需配置发信。腾讯企业邮箱已自动设置发信服务器；测试发信会向本邮箱发送一封邮件。</p>
+              <div class="mail-form-grid">
+                <label>发信服务器（SMTP）<input name="smtp_host" placeholder="自动使用 smtp.exmail.qq.com" autocomplete="off" spellcheck="false"></label>
+                <label>SMTP 端口<input name="smtp_port" type="number" min="1" max="65535" required value="465"></label>
+                <label>SMTP 安全连接<select name="smtp_security"><option value="ssl">SSL/TLS</option><option value="starttls">STARTTLS</option></select></label>
+                <label>发信用户名<input name="smtp_username" placeholder="默认使用收信用户名" autocomplete="off" spellcheck="false"></label>
+                <label>发信密码<input name="smtp_password" type="password" autocomplete="new-password" placeholder="默认使用邮箱密码；编辑时留空沿用"></label>
+              </div>
+            </details>
+            <p class="mail-form-hint">密码仅保存在服务端，列表不会显示密码。收信测试不会标记邮件为已读。</p>
           </form>
         </section>
       </div>
@@ -244,6 +265,6 @@
 
   </div>
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
-  <script src="assets/app.js?v=1.5.2" defer></script>
+  <script src="assets/app.js?v=1.6.0" defer></script>
 </body>
 </html>
