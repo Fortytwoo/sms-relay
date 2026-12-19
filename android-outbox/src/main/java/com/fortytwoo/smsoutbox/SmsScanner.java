@@ -7,10 +7,14 @@ import android.telephony.SubscriptionInfo;
 import android.telephony.SubscriptionManager;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 final class SmsScanner {
     private static final Uri INBOX_URI = Uri.parse("content://sms/inbox");
+    private static final int BATCH_SIZE = 100;
+    private static final String[] ID_ONLY = {"_id"};
     private static final String[] PROJECTION = {
             "_id", "address", "body", "date", "sub_id"
     };
@@ -21,34 +25,56 @@ final class SmsScanner {
     static long latestSmsId(Context context) {
         try (Cursor cursor = context.getContentResolver().query(
                 INBOX_URI,
-                new String[]{"_id"},
+                ID_ONLY,
                 null,
                 null,
                 "_id DESC")) {
-            return cursor != null && cursor.moveToFirst() ? cursor.getLong(0) : 0L;
+            if (cursor == null) throw new IllegalStateException("sms_provider_unavailable");
+            if (!cursor.moveToFirst()) return 0L;
+            long id = cursor.getLong(0);
+            if (id <= 0) throw new IllegalStateException("sms_provider_invalid_id");
+            return id;
         }
     }
 
-    static List<MessageRecord> scanAfter(Context context, long afterId) {
-        List<MessageRecord> result = new ArrayList<>();
-        try (Cursor cursor = context.getContentResolver().query(
+    private static Cursor queryAfter(Context context, String[] columns, long afterId, long since) {
+        if (afterId < 0 || since < 0) throw new IllegalStateException("missing_scan_baseline");
+        Cursor cursor = context.getContentResolver().query(
                 INBOX_URI,
-                PROJECTION,
-                "_id > ?",
-                new String[]{Long.toString(Math.max(0L, afterId))},
-                "_id ASC")) {
-            if (cursor == null) {
-                return result;
-            }
-            while (cursor.moveToNext()) {
+                columns,
+                since == 0 ? "_id > ?" : "_id > ? AND date >= ?",
+                since == 0 ? new String[]{Long.toString(afterId)}
+                        : new String[]{Long.toString(afterId), Long.toString(since)},
+                "_id ASC");
+        if (cursor == null) throw new IllegalStateException("sms_provider_unavailable");
+        return cursor;
+    }
+
+    static int countAfter(Context context, long afterId, long since) {
+        try (Cursor cursor = queryAfter(context, ID_ONLY, afterId, since)) {
+            return cursor.getCount();
+        }
+    }
+
+    static List<MessageRecord> scanAfter(Context context, long afterId, long since) {
+        List<MessageRecord> result = new ArrayList<>();
+        Map<Integer, String> simBySubscription = new HashMap<>();
+        try (Cursor cursor = queryAfter(context, PROJECTION, afterId, since)) {
+            long previous = afterId;
+            // Never materialize the full inbox to replay history. The caller
+            // commits this batch with its high-water mark before the next scan.
+            while (result.size() < BATCH_SIZE && cursor.moveToNext()) {
+                long id = cursor.getLong(0);
+                if (id <= previous) throw new IllegalStateException("sms_provider_invalid_order");
+                previous = id;
                 int subscriptionId = cursor.isNull(4) ? -1 : cursor.getInt(4);
                 result.add(new MessageRecord(
-                        cursor.getLong(0),
+                        id,
                         cursor.getLong(3),
                         cursor.getString(1),
                         cursor.getString(2),
                         subscriptionId,
-                        simInfo(context, subscriptionId)));
+                        simBySubscription.computeIfAbsent(subscriptionId, sub -> simInfo(context, sub))));
             }
         }
         return result;
@@ -56,6 +82,7 @@ final class SmsScanner {
 
     @SuppressWarnings("deprecation")
     static String simInfo(Context context, int subscriptionId) {
+        if (subscriptionId < 0) return "SIM__";
         String slot = "SIM";
         String carrier = "";
         String phone = "";
@@ -74,9 +101,9 @@ final class SmsScanner {
                 carrier = displayCarrier == null ? "" : clean(displayCarrier.toString());
                 phone = clean(info.getNumber());
             }
-        } catch (SecurityException ignored) {
-            // Permissions are granted by the managed ADB deployment. Keep delivery functional
-            // even when a carrier hides the phone number.
+        } catch (RuntimeException ignored) {
+            // Optional carrier information may be unavailable during SIM
+            // changes or when permissions are withheld. Preserve the SMS.
         }
         return slot + "_" + carrier + "_" + phone;
     }

@@ -22,7 +22,7 @@ GET /health
 
 ## 鉴权
 
-短信读取接口使用独立的 64 字符只读 API Key。生产环境 Key 不写入本公开文档，请通过安全渠道取得并保存到环境变量 `SMS_RELAY_READ_API_KEY`。
+短信读取接口使用独立的 64 字符只读 API Key。读写 Key 均为不含空白的可见 ASCII 字符，且彼此不同。生产环境 Key 不写入本公开文档，请通过安全渠道取得并保存到环境变量 `SMS_RELAY_READ_API_KEY`。
 
 推荐请求头：
 
@@ -58,14 +58,14 @@ curl 'https://api.midi.lizhijian.xyz/sms-relay/v1/messages?after_id=0&limit=50' 
 | `after_id` | integer | 否 | 返回 `id` 大于该值的短信；首次增量读取使用 `0` |
 | `limit` | integer | 否 | 每页数量，范围 `1-200`，默认 `50` |
 | `message_type` | string | 否 | `sms` 或 `email`；不传返回所有消息 |
-| `recipient` | string | 否 | 按完整接收邮箱精确筛选，URL 编码；可与类型、历史或增量游标组合 |
+| `recipient` | string | 否 | 按完整接收邮箱精确筛选。域名统一小写，@ 前保留大小写。地址中的 `+` 需编码为 `%2B` |
 
 增量响应按 `id` 升序排列：
 
 ```json
 {
   "ok": true,
-  "count": 2,
+  "count": 1,
   "messages": [
     {
       "id": 124,
@@ -87,7 +87,7 @@ curl 'https://api.midi.lizhijian.xyz/sms-relay/v1/messages?after_id=0&limit=50' 
       "sim_phone": "13800000000"
     }
   ],
-  "next_after_id": 125,
+  "next_after_id": 124,
   "has_more": false
 }
 ```
@@ -104,6 +104,8 @@ curl 'https://api.midi.lizhijian.xyz/sms-relay/v1/messages?after_id=0&limit=50' 
 
 飞书验证码卡片的安全复制页使用 `GET /v1/messages/<id>/code`，沿用本节同一只读 Key 或中央 OAuth 会话鉴权。消息不存在返回 `404`，未识别到唯一验证码时 `verification_code` 为空。详情见 [邮件验证码与卡片](EMAIL.md#邮件验证码与飞书卡片)。
 
+复制页路径中的 `id` 为 1 至 18 位正整数。该接口通常返回数值型 ID，超过 JavaScript 安全整数上限 `9007199254740991` 时返回十进制字符串。复制页只展示与请求 ID 一致的响应。
+
 不传 `after_id` 时，按 `id` 倒序返回最近短信：
 
 ```bash
@@ -118,7 +120,7 @@ curl 'https://api.midi.lizhijian.xyz/sms-relay/v1/messages?before_id=100&limit=2
   -H "X-API-Key: ${SMS_RELAY_READ_API_KEY}"
 ```
 
-`before_id` 与 `after_id` 不能同时使用。普通历史查询的响应只包含 `ok`、`count` 和 `messages`，不包含增量游标字段。
+`before_id` 与 `after_id` 不能同时使用，取值范围为 `0` 到 `9223372036854775807`。同一查询参数只传一次。普通历史查询的响应只包含 `ok`、`count` 和 `messages`，不包含增量游标字段。
 
 ## 短信字段
 
@@ -163,6 +165,8 @@ curl 'https://api.midi.lizhijian.xyz/sms-relay/v1/messages?before_id=100&limit=2
 
 ### 写入幂等语义
 
+`POST /v1/messages` 接受 UTF-8 JSON 对象。整个请求体最多 64 KiB，正文最多 32768 个字符。拒绝重复字段、非有限数值和无效 Unicode。短信正文不得全为空白，发送方、正文及原始接收时间的首尾空白会保存。短信有多个不同验证码时不自动选取，重复出现的同一码仍可提取。文件提取码和解压密码优先。
+
 以下 60 秒时间漂移规则只用于原短信等非邮件消息。`email` 要求 `recipient` 和 `source_message_id`，两者共同确定投递身份；不同邮箱或不同邮件标识独立保存，同一标识重试不会再次通知飞书。接口字段和完整语义见 [邮箱接入](EMAIL.md)。
 
 同一短信由原 SmsForwarder 与可靠投递 Outbox 重复提交时，只保留一条记录。服务端按以下字段判断投递身份：
@@ -173,6 +177,12 @@ curl 'https://api.midi.lizhijian.xyz/sms-relay/v1/messages?before_id=100&limit=2
 - `source_received_at`（可解析时间相差不超过 60 秒时视为同一接收时间）
 
 `message_type`、`sender` 和 `content` 必须逐字一致；只有设备接收时间允许上述小幅漂移。时间为空、格式不可解析或一个带时区而另一个不带时区时，仅逐字相同才会去重。`sim_info`、`device_name` 和 `app_version` 属于投递客户端元数据，不参与重复判断。重复请求返回已有消息的 `id`、`message_key`、`duplicate=true` 和当前 `lark_push_status`，不会再次推送飞书。验证码、文件提取码及解压密码的正文和大小写均逐字保留。
+
+首次升级会在一个事务内分批补齐旧记录的去重索引。已保存的 `message_key`、ID、通知状态和原始内容不变。此前版本已经去掉的首尾空白无法还原。如果重发旧版保存前带有首尾空白的原文，可能产生新记录。
+
+### 通知与重试
+
+有唯一可用码且已配置群通知时，新消息进入 `pending`。失败后从 60 秒开始逐次延长等待时间，最长 1 小时，含首次发送累计最多 10 次。重试时间随记录持久化，新消息不会使旧记录提前重试。每批最多 10 条，积压时给首次发送预留 8 个名额，给到期重试预留 2 个，空余名额可以互用。若外部已接收但本地写回失败，重试沿用原 UUID，最终去重仍取决于飞书服务。
 
 ## 平台 URL 识别
 
@@ -215,7 +225,11 @@ curl --get 'https://api.midi.lizhijian.xyz/sms-relay/v1/platforms/identify' \
 | `200` | `{"ok":true,...}` | 请求成功 |
 | `400` | `{"ok":false,"error":"invalid_query"}` | 参数格式错误，或同时传入 `before_id` 和 `after_id` |
 | `401` | `{"ok":false,"error":"unauthorized"}` | API Key 缺失、错误或权限不匹配 |
+| `403` | `{"ok":false,"error":"invalid_origin"}` | 配置操作或退出登录的请求来源不符合要求 |
 | `404` | `{"ok":false,"error":"not_found"}` | 接口路径不存在 |
+| `413` | `{"ok":false,"error":"invalid_body_size"}` | 请求体为空或超过上限 |
+| `415` | `{"ok":false,"error":"content_type_must_be_application_json"}` | 写入接口要求 JSON |
+| `503` | `{"ok":false,"error":"storage_unavailable"}` | 存储暂不可用，请保留原消息身份稍后重试 |
 
 ## PowerShell 示例
 

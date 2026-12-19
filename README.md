@@ -1,14 +1,13 @@
 # SMS Relay
 
-一个轻量、自托管的短信中转服务。Android 端可通过
-[SmsForwarder](https://github.com/pppscn/SmsForwarder) 把短信发送到服务端；服务端保存短信、自动识别常见验证码，并提供接入中央 OAuth 的网页收件箱。识别到验证码后，还可以把验证码推送到指定飞书群。
+一个轻量、自托管的短信与邮件收件箱。Android 端可使用 [SMS Reliable Outbox](android-outbox/README.md) 或 [SmsForwarder](https://github.com/pppscn/SmsForwarder) 投递短信。网页通过中央 OAuth 登录，可查阅消息、复制验证码和管理邮箱。也可配置飞书群通知。
 
-项目只使用 Python 标准库和原生浏览器 API，不依赖 Web 框架或前端构建工具。
+服务端只使用 Python 标准库，网页使用原生浏览器 API，无需前端构建工具。
 
 ## 功能
 
 - 多个腾讯企业邮箱接码：IMAP/TLS 接收、独立游标和邮箱隔离去重，与短信共用提取、查询及通知，见 [邮箱接入配置](docs/EMAIL.md)。
-- 独立的 64 位写入与只读 API Key，支持 `X-API-Key` 和 Bearer Header。
+- 独立的写入与只读 API Key，各为 64 个可见 ASCII 字符且不含空格，支持 `X-API-Key` 和 Bearer Header。
 - SQLite 持久化；同一发送方、正文和消息类型在 60 秒设备接收时间漂移内按同一短信去重。
 - 自动识别 4–8 位数字或字母数字验证码，以及 4–32 位字母数字文件提取码或解压密码；所有值均保留短信中的原始大小写。
 - 自动把短信中第一个非空 `【…】` 签名提取为 `tag`，历史短信无需迁移即可返回标签。
@@ -17,21 +16,22 @@
 - BFF 服务端 Session：中央 access/refresh token 只保存在 SQLite，浏览器仅持有随机 opaque Cookie。
 - 每次受保护访问执行短缓存 introspection；中央撤权、站点停用或服务不可用时 fail closed。
 - 验证码点击复制，显示接收短信的 SIM 卡槽和手机号。
-- 可选的飞书群验证码通知（包含短信 `tag` 平台标签），失败后后台重试。
-- 响应式中文网页，支持搜索、分页和自动刷新。
+- 飞书验证码卡片可带平台标签，复制时需要登录。通知失败后按退避时间重试，每条最多尝试 10 次。
+- 收件箱按类型和邮箱筛选，可在已加载的消息中搜索并继续翻页。阅读历史时，新消息提示不会打断当前阅读。
 - Docker 非 root、只读根文件系统、最小权限运行。
 
 ## 架构
 
 ```text
-Android / SmsForwarder
-        │ HTTPS + 64 位 API Key
+Android / Outbox / SmsForwarder
+        │ HTTPS + 写入 API Key
         ▼
 Nginx / Caddy / Traefik
         │ 127.0.0.1:8000
         ▼
 SMS Relay ──────► SQLite
     │
+    ├───────────► IMAP/TLS（可选多邮箱接收）
     ├───────────► Central OAuth（网页登录、introspection、refresh、revoke）
     └───────────► Feishu Bot（可选群通知）
 ```
@@ -45,29 +45,31 @@ SMS Relay ──────► SQLite
 ```bash
 git clone https://github.com/Fortytwoo/sms-relay.git
 cd sms-relay
-cp .env.example .env
+if [ ! -e .env ] && [ ! -L .env ]; then
+    (umask 077 && cp .env.example .env)
+fi
 ```
 
 Windows PowerShell 使用：
 
 ```powershell
-Copy-Item .env.example .env
+if (-not (Test-Path -LiteralPath .env)) { Copy-Item -LiteralPath .env.example -Destination .env }
 ```
 
-分别生成两个独立的 64 字符随机值，填入 `.env`：
+首次安装时，分别生成两个独立的 64 字符随机值，填入 `.env`：
 
 ```bash
 uv run python -c "import secrets; print(secrets.token_hex(32))"
 uv run python -c "import secrets; print(secrets.token_hex(32))"
 ```
 
-必须修改的配置：
+已有安装请先核对现有配置，保留原密钥和已注册的回调地址。
 
 | 变量 | 用途 |
 | --- | --- |
 | `SMS_RELAY_API_KEY` | Android 端写入 API 使用的 64 字符密钥 |
 | `SMS_RELAY_READ_API_KEY` | 外部程序读取短信使用的独立 64 字符密钥 |
-| `AUTH_ISSUER` | 中央认证 issuer；生产为 `https://auth.midi.lizhijian.xyz` |
+| `AUTH_ISSUER` | 中央认证 issuer，需与注册信息一致 |
 | `AUTH_CLIENT_ID` | 已注册 public client；本项目为 `sms-relay-web` |
 | `AUTH_AUDIENCE` | introspection 固定 audience；本项目为 `sms-relay-api` |
 | `AUTH_SCOPES` | 必须具备的入口 scope；本项目为 `sms-relay:access` |
@@ -79,33 +81,38 @@ uv run python -c "import secrets; print(secrets.token_hex(32))"
 
 ### 2. 配置中央授权
 
-SMS Relay 不再直接接入飞书 OAuth，也不在本地维护 Open ID、Union ID、部门或个人登录白名单。中央认证必须预先注册并授权本项目的固定客户端合同：
+按[中央认证接入](docs/AUTHENTICATION.md)核对客户端注册、授权和回调地址。先为正式用户或部门建立 grant，再为 `sms-relay-web` 启用动态授权策略。应用入口权限由中央 OAuth 决定。
 
-```text
-issuer:       https://auth.midi.lizhijian.xyz
-client_id:    sms-relay-web
-audience:     sms-relay-api
-scope:        sms-relay:access
-redirect_uri: https://api.midi.lizhijian.xyz/sms-relay/auth/callback
-```
-
-中央侧需要先为正式用户或部门建立 grant，再为 `sms-relay-web` 启用动态授权策略。grant 尚未准备时不要直接启用策略，否则普通用户会被默认拒绝。应用只接受中央 introspection 中 `active=true`、`clientId=sms-relay-web` 且 scopes 包含 `sms-relay:access` 的主体，不再执行第二套本地白名单。
-
-完整登录、服务端 Session、refresh/revoke、失败关闭语义和上线前置条件见 [docs/AUTHENTICATION.md](docs/AUTHENTICATION.md)。
-
-当前 `ys` 到中央认证公网IP的带SNI TLS会被跨云链路重置。部署到该主机时可设置
-`AUTH_BACKCHANNEL_IP=139.196.114.210`，仅将服务端 metadata/token/introspection/
-revoke传输改为固定IP；浏览器授权URL和OAuth issuer保持域名。该模式不会关闭CA校验，
-详情及抓包边界见上述认证文档。
+`AUTH_BACKCHANNEL_IP` 默认留空。仅在现场确认域名链路异常且已验证指定 IP 的连通性和证书时使用该选项。浏览器授权地址和 issuer 保持原域名，服务端仍需校验公开 CA 和 IP SAN。
 
 如需群通知，再在飞书开放平台启用机器人和发送群消息权限，把机器人加入目标群，并填写 `FEISHU_APP_ID`、`FEISHU_APP_SECRET` 和 `FEISHU_CHAT_ID`。这些凭据只用于消息推送，不参与网页登录，也不要提交到仓库。
 
 ### 3. 启动服务
 
+Linux 上使用 rootful Docker 且未启用 UID 重映射时，容器以 `10001:10001` 写入 `./data`。从项目根目录执行以下命令，先创建私有目录或检查已有目录，再启动 Compose。需要 `sudo` 和 `setpriv`。
+
 ```bash
-docker compose up -d --build
+sudo sh -eu -c '
+    test ! -L ./data
+    if [ ! -e ./data ]; then
+        mkdir -m 0700 -- ./data
+        chown 10001:10001 -- ./data
+    fi
+    cd ./data
+    exec setpriv --reuid=10001 --regid=10001 --clear-groups \
+        sh -c "test -r . && test -w . && test -x ."
+' && docker compose up -d --build
+```
+
+检查失败时先核对挂载路径、UID 映射和目录权限，保留现有数据和属主。Docker Desktop、rootless Docker 或启用用户命名空间的环境请按实际映射准备可写目录，随后运行 `docker compose up -d --build`。
+
+升级前备份 SQLite、邮箱配置与原版本，并确认备份可恢复。已有数据库需允许容器用户读写数据库及 WAL 相关文件。首次启动会为历史短信补齐去重索引，数据量大时需预留磁盘和启动时间。
+
+启动后检查服务进程。
+
+```bash
 docker compose ps
-curl http://127.0.0.1:8000/health
+curl --fail http://127.0.0.1:8000/health
 ```
 
 较旧的 Docker 环境可把 `docker compose` 替换为 `docker-compose`。默认只监听宿主机 `127.0.0.1:8000`，SQLite 数据保存在 `./data/sms-relay.db`。
@@ -118,7 +125,7 @@ curl http://127.0.0.1:8000/health
 
 ### 4. 配置 HTTPS 反向代理
 
-把 [nginx-location.conf](nginx-location.conf) 放进你的 HTTPS `server` 块。示例假设公开路径是 `/sms-relay/`，并代理到本机的 `127.0.0.1:8000`。
+把 [nginx-location.conf](nginx-location.conf) 放进对应域名的 HTTPS `server` 块。示例假设 Nginx 直接接收客户端请求，公开路径是 `/sms-relay/`，并代理到本机的 `127.0.0.1:8000`。若还有前置代理，请先配置可信代理来源，保留浏览器访问的协议、主机和端口。示例关闭此路径的 Nginx 访问日志，避免记录 OAuth 参数、收件邮箱和平台 URL。
 
 如果修改公开路径，请同时修改：
 
@@ -152,22 +159,24 @@ curl http://127.0.0.1:8000/health
 }
 ```
 
-然后创建“转发全部短信”规则并选择该通道。`configure_smsforwarder.py` 可以直接更新兼容版本的 SmsForwarder Room 数据库；操作前务必停止应用并备份数据库：
+手动配置时创建“转发全部短信”规则并选择该通道。若使用 `configure_smsforwarder.py` 更新兼容版本的 Room 数据库，请先停止 SmsForwarder，备份数据库和关联的 WAL 文件，并从受控环境传入 `SMS_RELAY_API_KEY`。脚本不会自动读取 `.env`。
 
 ```bash
-SMS_RELAY_API_KEY='<64-character-secret>' uv run python configure_smsforwarder.py \
+uv run python configure_smsforwarder.py \
   /path/to/sms_forwarder.db \
   --webhook-url https://relay.example.com/sms-relay/v1/messages \
   --device-name android-phone
 ```
 
-脚本会把 API Key 写入 SmsForwarder 数据库，因此数据库副本同样属于敏感文件，不能提交到仓库。
+脚本按完整 Webhook URL 精确匹配通道。没有匹配时会创建通道和全部短信规则。若已有同名通道指向不同地址、多个通道匹配、通道被其他规则共用或已有自定义规则，脚本会停止。更换接收地址时，请先在 SmsForwarder 中核对并修改原通道。成功后密钥保存在数据库中，请妥善保护数据库及其副本。
 
 ### 可靠投递 Outbox
 
-`android-outbox/` 提供设备侧持久化补偿层。它在收到 `SMS_RECEIVED` 广播时先把短信同步写入私有 SQLite Outbox，只有服务端返回 HTTP 2xx 且 JSON `ok=true` 后才确认成功；DNS、网络和 5xx 故障按指数退避，并在网络重新验证后立即补传。
+Android 8.0 及以上可使用 [SMS Reliable Outbox](android-outbox/README.md)。完成配置后，短信广播先写入私有 SQLite 队列。服务端返回 HTTP 2xx 且 JSON 的 `ok` 为布尔值 `true` 才确认成功。断网时保留队列，网络恢复后检查到期项。
 
-原 SmsForwarder 和 Outbox 可以同时启用。服务端以短信类型、发送方、正文和设备接收时间作为投递身份，忽略客户端版本、设备名和 SIM 展示格式差异；两个客户端上报的设备接收时间即使相差不超过 60 秒，也只会入库和推送一次。设备安装、动态 Key 配置与 Magisk systemizer 说明见 [`android-outbox/README.md`](android-outbox/README.md)。
+两个转发器可并用。类型、发送方和正文完全相同，且设备接收时间可比较、相差不超过 60 秒时，重复请求复用原记录，不会再次安排通知。详见[写入幂等语义](docs/API.md#写入幂等语义)。
+
+首次配置默认从当前收件箱建立起点。更换接收端会将待发项投递到新地址，请先核对目标和积压数量。升级需沿用原签名身份，测试签名包不能用于覆盖升级。构建、权限、设备状态及升级边界见 [Android 指南](android-outbox/README.md)。
 
 ## API
 
@@ -175,9 +184,13 @@ SMS_RELAY_API_KEY='<64-character-secret>' uv run python configure_smsforwarder.p
 | --- | --- | --- |
 | `GET /health` | 无 | 只返回存活状态，不返回短信数量 |
 | `GET /v1/mailboxes` | 中央 OAuth 应用会话或只读 API Key | 查看邮箱同步状态，不返回凭据 |
+| `GET /v1/mailboxes/config` | 中央 OAuth 应用会话 | 读取邮箱配置与状态，隐藏密码 |
+| `POST /v1/mailboxes/config`、`PUT /v1/mailboxes/config/{id}`、`DELETE /v1/mailboxes/config/{id}` | 应用会话及同源 Origin | 新增、编辑和删除邮箱 |
+| `POST /v1/mailboxes/config/{id}/test/receive`、`POST /v1/mailboxes/config/{id}/test/send` | 应用会话及同源 Origin | 测试收信或发信，发信测试会向该邮箱实际发送邮件 |
 | `POST /v1/messages` | 写入 API Key | 接收一条短信或邮件 |
 | `GET /v1/messages?limit=50&before_id=123` | 中央 OAuth 应用会话或只读 API Key | 按 ID 倒序分页读取历史消息；支持类型和邮箱筛选 |
 | `GET /v1/messages?limit=50&after_id=123` | 中央 OAuth 应用会话或只读 API Key | 按 ID 正序获取游标之后的新消息；支持类型和邮箱筛选 |
+| `GET /v1/messages/{id}/code` | 中央 OAuth 应用会话或只读 API Key | 复制页所需的验证码和来源摘要 |
 | `GET /v1/platforms/identify?url=...` | 中央 OAuth 应用会话或只读 API Key | 根据页面 URL 返回标准平台 `tag` |
 | `GET /auth/login` | 无 | 生成 state/PKCE 并跳转中央认证 |
 | `GET /auth/callback` | OAuth state + issuer + transaction Cookie | 兑换中央 token 并创建 BFF Session |
@@ -264,16 +277,26 @@ curl 'https://relay.example.com/sms-relay/v1/messages?after_id=123&limit=50' \
 ```bash
 uv run python -m unittest discover -s tests -v
 node --check web/app.js
+node --check web/copy.js
+node --test tests/test_web_app.js
+uv run python tests/check_linux_bootstrap.py
 ```
+
+上述测试使用本地临时数据与外部服务替身。Android 主机测试和离线构建命令见 [Android 构建](android-outbox/README.md#构建)。Docker 构建仅包含服务端依赖的模块和静态资源，新增运行文件时请同步检查 `.dockerignore` 和 `Dockerfile`。
+
+可选的浏览器集成检查需要本机已有 Playwright 和 Chromium。在该 Python 环境执行 `python tests/check_browser.py`，可加 `--output docs/qa/browser` 保存合成数据截图。检查使用随机回环端口、临时 SQLite 和认证、邮箱、剪贴板替身，覆盖登录、历史翻页、定时刷新、邮箱管理及复制回跳。
+
+`check_linux_bootstrap.py` 默认只核对容器用户、挂载路径和启动命令。要验证实际文件权限，请先审阅本页的目录预检命令，再在一次性 Linux 环境以 root 运行 `python3 tests/check_linux_bootstrap.py --exercise`。该模式在临时目录执行预检，以 UID 10001 验证 SQLite WAL 写入，不启动 Compose。
 
 项目结构：
 
 ```text
 app.py                       HTTP API、BFF Session、SQLite 与飞书通知
 mail_receiver.py             多邮箱 IMAP/TLS 接收、MIME 解析与持久游标
+mailbox_config.py            邮箱配置存储与热更新
 central_auth.py              中央 OAuth metadata、PKCE、token、introspection 与 revoke
 web/                         无构建步骤的网页收件箱
-tests/                       标准库 unittest 测试
+tests/                       Python unittest 与 Node.js 交互回归
 android-outbox/              Android 持久化 Outbox、构建脚本与 Magisk systemizer
 configure_smsforwarder.py    SmsForwarder 数据库配置辅助脚本
 compose.yaml                 本地安全默认的容器部署

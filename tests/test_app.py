@@ -4,10 +4,12 @@ import json
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -19,6 +21,7 @@ from app import (
     extract_email_verification_code,
     build_verification_card,
     identify_platform,
+    open_db,
     parse_sim_info,
 )
 from central_auth import CentralAuthUnavailable
@@ -118,7 +121,7 @@ class RelayApiTests(unittest.TestCase):
             auth_client=self.auth,
             introspection_cache_seconds=0,
         )
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True)
         self.thread.start()
         self.base_url = f"http://127.0.0.1:{self.server.server_port}"
 
@@ -214,6 +217,55 @@ class RelayApiTests(unittest.TestCase):
             {"ok": True, "status": "healthy"},
         )
 
+    def test_rejected_json_is_always_answered_and_does_not_create_a_mailbox(self):
+        cookie, _ = self.login()
+        for method, path in (("POST", "/v1/mailboxes/config"), ("PUT", "/v1/mailboxes/config/test"),
+                             ("POST", "/v1/messages")):
+            for raw in (b"null", b"[]", b'{"test":', b'{"content":"a","content":"b"}',
+                        b'{"content":NaN}', b"[" * 1100 + b"]" * 1100):
+                with self.subTest(method=method, path=path, size=len(raw)):
+                    headers = {"Content-Type": "application/json", "Cookie": cookie,
+                               "Origin": self.base_url, "X-API-Key": WRITE_API_KEY}
+                    request = urllib.request.Request(self.base_url + path, raw, headers, method=method)
+                    with self.assertRaises(urllib.error.HTTPError) as raised:
+                        urllib.request.urlopen(request, timeout=3)
+                    with raised.exception as response:
+                        self.assertEqual(response.code, 400)
+                        self.assertEqual(json.loads(response.read())["error"], "invalid_body")
+        self.assertFalse(self.server.mailbox_config.list_public())
+        self.assertIsNone(self.server.mail_receiver)
+
+    def test_save_and_delete_roll_back_when_receiver_cannot_apply(self):
+        cookie, _ = self.login()
+        path, origin = "/v1/mailboxes/config", {"Origin": self.base_url}
+        payload = {"id": "test", "address": "test@example.test", "host": "imap.example.test",
+                   "password": "synthetic-password", "smtp_host": "smtp.example.test"}
+        config = self.server.mailbox_config
+        with patch("mail_receiver.MailReceiver.start", side_effect=RuntimeError("synthetic error")):
+            status, body = self.request("POST", path, payload, cookie=cookie, extra_headers=origin)
+        self.assertEqual((status, body["error"]), (500, "mailbox_save_failed"))
+        self.assertIsNone(self.server.mail_receiver)
+        self.assertFalse(config.path.exists())
+        self.assertEqual(config.list_public(), [])
+        with patch("mail_receiver.MailReceiver.start"):
+            self.assertEqual(self.request("POST", path, payload, cookie=cookie, extra_headers=origin)[0], 200)
+        original = config.path.read_bytes()
+        with patch.object(self.server.mail_receiver, "replace_accounts", side_effect=sqlite3.OperationalError):
+            status, body = self.request("DELETE", path + "/test", cookie=cookie, extra_headers=origin)
+        self.assertEqual((status, body["error"]), (500, "mailbox_save_failed"))
+        self.assertEqual(config.path.read_bytes(), original)
+        self.assertEqual(config.accounts, self.server.mail_receiver.accounts)
+        with patch("mail_receiver.test_send", side_effect=MailboxLoginError("smtp_password_required")):
+            status, body = self.request("POST", path + "/test/test/send", cookie=cookie, extra_headers=origin)
+        self.assertEqual((status, body["error"]), (400, "smtp_password_required"))
+
+    def test_storage_failure_is_a_retryable_response_without_database_details(self):
+        with patch("app.open_db", side_effect=sqlite3.OperationalError("fixture private path")):
+            for method, key in (("GET", READ_API_KEY), ("POST", WRITE_API_KEY)):
+                status, body = self.request(method, "/v1/messages",
+                                            {"content": "fixture"} if method == "POST" else None, key)
+                self.assertEqual((status, body), (503, {"ok": False, "error": "storage_unavailable"}))
+
     def test_mailbox_configuration_requires_session_and_origin_and_redacts_secrets(self) -> None:
         path = "/v1/mailboxes/config"
         origin = {"Origin": self.base_url}
@@ -295,12 +347,13 @@ class RelayApiTests(unittest.TestCase):
         self.assertIn('class="auth-copy"', page)
         self.assertIn('class="auth-visual"', page)
         self.assertIn("统一身份服务", page)
-        self.assertIn("安全访问工作空间", page)
         self.assertIn("SMS Relay 短信中继", page)
         self.assertIn("使用飞书安全登录", page)
-        self.assertIn("仅用于身份验证，不会读取或修改业务数据。", page)
-        self.assertIn("一次验证，全局通行", page)
-        self.assertIn('src="assets/login-visual.svg?v=1.3.0"', page)
+        self.assertIn('aria-label="退出登录"', page)
+        self.assertIn('role="switch"', page)
+        self.assertIn('id="mail-form" method="post"', page)
+        self.assertRegex(page, r'src="assets/login-visual\.svg\?v=[\d.]+"')
+        self.assertNotIn("身份已验证", visual)
         self.assertIn('id="detail-tag-row"', page)
         self.assertIn('id="detail-phone"', page)
         self.assertEqual(headers["x-frame-options"], "DENY")
@@ -861,8 +914,83 @@ class RelayApiTests(unittest.TestCase):
             connection.close()
         self.assertEqual(row, ("rotated-access-token", "rotated-refresh-token"))
 
+    def test_copy_login_returns_to_original_message_only_once(self):
+        large_id = "100000000000000001"
+        for invalid in ("0", "01", "123/456", "1&copy_message_id=2", "1234567890123456789"):
+            self.assertEqual(self.request_raw("GET", "/auth/login?copy_message_id=" + invalid)[0], 400)
+        status, _, headers = self.request_raw("GET", "/auth/login?copy_message_id=" + large_id)
+        self.assertEqual(status, 302)
+        self.assertNotIn("copy_message_id", headers["Location"])
+        state = urllib.parse.parse_qs(urllib.parse.urlsplit(headers["Location"]).query)["state"][0]
+        binding = headers["Set-Cookie"].split(";", 1)[0]
+        callback = "/auth/callback?" + urllib.parse.urlencode({
+            "code": "fixture", "state": state, "iss": self.auth.issuer, "copy_message_id": "42",
+        })
+        status, _, headers = self.request_raw("GET", callback, cookie=binding)
+        self.assertEqual(status, 302)
+        self.assertEqual(headers["Location"], self.server.auth_success_uri + "copy?message_id=" + large_id)
+        self.assertEqual(self.request_raw("GET", callback, cookie=binding)[0], 400)
+        row = self.server.ingest_message({"content": "OTP a7C91d"})
+        with open_db(self.db_path) as db:
+            db.execute("UPDATE messages SET id=? WHERE id=?", (int(large_id), row["id"]))
+        status, body = self.request("GET", f"/v1/messages/{large_id}/code", api_key=READ_API_KEY)
+        self.assertEqual((status, body["message"]["id"]), (200, large_id))
+
+    def test_revalidation_never_switches_the_session_subject(self):
+        cookie, _ = self.login()
+        self.auth.introspection["principal"]["unionId"] = "different-test-user"
+        self.assertEqual(self.request("GET", "/auth/session", cookie=cookie)[0], 401)
+        self.auth.introspection["principal"]["unionId"] = "union-test"
+        self.assertEqual(self.request("GET", "/auth/session", cookie=cookie)[0], 401)
+
+    def test_slow_refresh_does_not_block_other_user_and_logout_revokes_rotated_grant(self):
+        first, _ = self.login()
+        with open_db(self.db_path) as db:
+            db.execute("UPDATE oauth_sessions SET access_expires_at=0")
+        second, _ = self.login()
+        self.server.introspection_cache_seconds = 300
+        entered, release = threading.Event(), threading.Event()
+        refresh = self.auth.refresh
+
+        def slow_refresh(token):
+            entered.set()
+            if not release.wait(10):
+                raise AssertionError("refresh stalled")
+            return refresh(token)
+
+        with patch.object(self.auth, "refresh", slow_refresh), ThreadPoolExecutor(max_workers=3) as pool:
+            active = pool.submit(self.server.resolve_session, first)
+            try:
+                self.assertTrue(entered.wait(3))
+                queued = pool.submit(self.server.logout_session, first)
+                other = pool.submit(self.server.resolve_session, second)
+                self.assertEqual(other.result(timeout=3)["subject"], "union-test")
+                self.assertFalse(queued.done())
+            finally:
+                release.set()
+            self.assertIsNotNone(active.result(timeout=3))
+            queued.result(timeout=3)
+        self.assertEqual(self.auth.refresh_calls, ["central-refresh-token"])
+        self.assertEqual(self.auth.revoke_calls, ["rotated-refresh-token"])
+        self.assertIsNone(self.server.resolve_session(first))
+        self.assertEqual(self.server._session_locks, {})
+
+    def test_expiry_during_introspection_is_not_extended(self):
+        cookie, _ = self.login()
+        now = int(time.time())
+        with open_db(self.db_path) as db:
+            db.execute("UPDATE oauth_sessions SET idle_expires_at=?", (now + 1,))
+        with patch("app.time.time", side_effect=[now, now + 2]):
+            self.assertIsNone(self.server.resolve_session(cookie))
+        with open_db(self.db_path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM oauth_sessions").fetchone()[0], 0)
+
     def test_logout_revokes_before_deleting_and_fails_closed(self) -> None:
         cookie, _ = self.login()
+        for headers in ({"Origin": "https://another.example.test"}, {"Sec-Fetch-Site": "same-site"}):
+            self.assertEqual(self.request("POST", "/auth/logout", cookie=cookie, extra_headers=headers),
+                             (403, {"ok": False, "error": "invalid_origin"}))
+        self.assertEqual(self.auth.revoke_calls, [])
         self.auth.revoke_error = CentralAuthUnavailable("unavailable")
         failed_status, _, failed_headers = self.request_raw(
             "POST", "/auth/logout", cookie=cookie

@@ -2,19 +2,29 @@
 
 const PAGE_SIZE = 50;
 const REFRESH_INTERVAL_MS = 15000;
+const REQUEST_TIMEOUT_MS = 90000;
 
 const state = {
   user: null,
   messages: [],
   selectedId: null,
+  mailboxAddresses: [],
   hasMore: false,
+  hasNewer: false,
+  reading: false,
+  refreshing: false,
   loading: false,
+  loadFailed: false,
+  requestController: null,
+  statusController: null,
+  sessionVersion: 0,
   refreshTimer: null,
 };
 
 const elements = {
   loginView: document.querySelector("#login-view"),
   inboxView: document.querySelector("#inbox-view"),
+  inboxPanel: document.querySelector(".inbox-panel"),
   mailSettingsView: document.querySelector("#mail-settings-view"),
   mailSettingsNav: document.querySelector("#mail-settings-nav"),
   mailAdd: document.querySelector("#mail-add"),
@@ -53,11 +63,13 @@ const elements = {
   detailSubject: document.querySelector("#detail-subject"),
   receiverLabel: document.querySelector("#receiver-label"),
   refreshButton: document.querySelector("#refresh-button"),
+  refreshLabel: document.querySelector("#refresh-label"),
   autoRefresh: document.querySelector("#auto-refresh"),
   messageList: document.querySelector("#message-list"),
   listEmpty: document.querySelector("#list-empty"),
   loadMore: document.querySelector("#load-more"),
   listFooter: document.querySelector("#list-footer"),
+  detailPanel: document.querySelector(".detail-panel"),
   detailEmpty: document.querySelector("#detail-empty"),
   detailCard: document.querySelector("#detail-card"),
   detailTagRow: document.querySelector("#detail-tag-row"),
@@ -82,13 +94,30 @@ function relativeUrl(path) {
   return new URL(path, window.location.href);
 }
 
-function apiUrl(beforeId) {
+function apiUrl({ beforeId, afterId }) {
   const url = relativeUrl("v1/messages");
-  url.searchParams.set("limit", String(PAGE_SIZE));
+  // A lookahead avoids presenting an empty page when the total is exactly 50.
+  url.searchParams.set("limit", String(afterId ? 1 : PAGE_SIZE + 1));
   if (beforeId) url.searchParams.set("before_id", String(beforeId));
+  if (afterId) url.searchParams.set("after_id", String(afterId));
   if (elements.messageType.value) url.searchParams.set("message_type", elements.messageType.value);
   if (elements.recipientFilter.value) url.searchParams.set("recipient", elements.recipientFilter.value);
   return url;
+}
+
+async function requestJson(url, { controller = new AbortController(), ...options } = {}) {
+  const timeout = window.setTimeout(() => controller.abort(new Error("request_timeout")), REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetch(url, { cache: "no-store", redirect: "error", ...options, signal: controller.signal });
+    if (response.status === 401) throw new Error("unauthorized");
+    const body = await response.json().catch(() => null);
+    if (controller.signal.aborted) throw controller.signal.reason || new Error("request_timeout");
+    if (!response.ok) throw new Error(body?.error || `http_${response.status}`);
+    if (body?.ok !== true) throw new Error("invalid_response");
+    return body;
+  } finally {
+    window.clearTimeout(timeout);
+  }
 }
 
 function createSvg(paths, viewBox = "0 0 24 24") {
@@ -116,7 +145,7 @@ function chevronIcon() {
 
 function setServiceState(ok) {
   elements.serviceState.classList.toggle("is-error", !ok);
-  elements.serviceStateText.textContent = ok ? "服务正常" : "连接异常";
+  elements.serviceStateText.textContent = ok ? "已连接" : "连接异常";
 }
 
 function setLoginError(message = "") {
@@ -129,7 +158,18 @@ function setLoginLoading(loading) {
   elements.feishuLogin.classList.toggle("is-loading", loading);
 }
 
-function showToast(message) {
+let copyAttempt = 0;
+
+function clearCopyFeedback() {
+  copyAttempt++;
+  if (elements.toast.dataset.context === "copy") {
+    elements.toast.hidden = true;
+    elements.toast.textContent = "";
+  }
+}
+
+function showToast(message, context = "") {
+  elements.toast.dataset.context = context;
   elements.toast.textContent = message;
   elements.toast.hidden = false;
   window.clearTimeout(showToast.timer);
@@ -137,25 +177,41 @@ function showToast(message) {
 }
 
 function showLogin(message = "") {
+  state.sessionVersion += 1;
   stopAutoRefresh();
   state.requestController?.abort();
+  stopMailboxStatus();
+  state.requestController = null;
   state.user = null;
   state.messages = [];
   state.selectedId = null;
+  state.mailboxAddresses = [];
+  state.hasMore = false;
+  state.hasNewer = false;
+  state.reading = false;
+  state.refreshing = false;
+  state.loadFailed = false;
+  state.loading = false;
+  elements.refreshButton.classList.remove("is-loading");
+  elements.signedInUser.textContent = "";
+  elements.searchInput.value = "";
+  elements.messageType.value = "";
   closeMailEditor(false);
   mailState.accounts = [];
   mailState.testResults.clear();
   mailState.loadVersion += 1;
   mailState.loading = false;
   mailState.loadFailed = false;
+  setMailBusy(false);
   elements.mailAccountList.setAttribute("aria-busy", "false");
   elements.mailAccountList.replaceChildren();
   mailNotice();
-  elements.messageList.replaceChildren();
-  elements.detailContent.textContent = "";
-  elements.detailSubject.textContent = "";
+  render();
   elements.recipientFilter.replaceChildren(new Option("全部邮箱", ""));
   elements.mailboxStatus.hidden = true;
+  elements.mailboxStatus.textContent = "";
+  elements.toast.hidden = true;
+  elements.toast.textContent = "";
   document.body.classList.remove("detail-open");
   document.body.classList.add("is-auth-view");
   elements.inboxView.hidden = true;
@@ -165,7 +221,19 @@ function showLogin(message = "") {
   elements.loginView.hidden = false;
   setLoginLoading(false);
   setLoginError(message);
-  window.setTimeout(() => elements.feishuLogin.focus(), 0);
+  elements.feishuLogin.focus();
+}
+
+function setActiveView(settings) {
+  clearCopyFeedback();
+  document.body.classList.remove("detail-open");
+  elements.inboxView.hidden = settings;
+  elements.mailSettingsView.hidden = !settings;
+  for (const [nav, active] of [[elements.inboxNav, !settings], [elements.mailSettingsNav, settings]]) {
+    nav.classList.toggle("is-active", active);
+    if (active) nav.setAttribute("aria-current", "page");
+    else nav.removeAttribute("aria-current");
+  }
 }
 
 function showInbox(user) {
@@ -175,12 +243,9 @@ function showInbox(user) {
   elements.loginView.hidden = true;
   elements.mainNav.hidden = false;
   elements.topbarActions.hidden = false;
-  elements.inboxView.hidden = false;
-  elements.mailSettingsView.hidden = true;
-  elements.inboxNav.classList.add("is-active");
-  elements.mailSettingsNav.classList.remove("is-active");
+  setActiveView(false);
   startAutoRefresh();
-  if (!state.messages.length) fetchMessages();
+  fetchMessages();
 }
 
 const mailState = { accounts: [], editingId: null, dirty: false, busy: false, loading: false, loadFailed: false,
@@ -199,51 +264,61 @@ function mailError(message = "") {
 }
 
 function showMailSettings() {
-  if (!elements.mailSettingsView.hidden) return;
+  if (!state.user || !elements.mailSettingsView.hidden) return;
   stopAutoRefresh();
-  document.body.classList.remove("detail-open");
-  elements.inboxView.hidden = true;
-  elements.mailSettingsView.hidden = false;
-  elements.inboxNav.classList.remove("is-active");
-  elements.mailSettingsNav.classList.add("is-active");
+  stopMailboxStatus();
+  setActiveView(true);
   loadMailAccounts();
 }
 
 async function mailRequest(path, options = {}) {
   const user = state.user;
-  const response = await fetch(relativeUrl(path), { cache: "no-store", ...options });
-  let body = {};
-  try { body = await response.json(); } catch { /* Keep a generic error below. */ }
-  if (response.status === 401) {
-    showLogin("登录已过期，请重新通过统一认证登录");
-    throw new Error("unauthorized");
+  if (!user) throw new Error("unauthorized");
+  try {
+    const body = await requestJson(relativeUrl(path), options);
+    if (user !== state.user) throw new Error("unauthorized");
+    if (!path.includes("/test/") && options.method !== "DELETE" && !Array.isArray(body.mailboxes)) {
+      throw new Error("invalid_response");
+    }
+    return body;
+  } catch (error) {
+    if (user !== state.user) throw new Error("unauthorized");
+    if (error.message === "unauthorized") showLogin("登录已过期，请重新登录");
+    throw error;
   }
-  if (!state.user || state.user !== user) throw new Error("unauthorized");
-  if (!response.ok) throw new Error(body.error || `http_${response.status}`);
-  return body;
 }
 
 function mailboxReason(error) {
   return {
     invalid_mailbox: "请检查邮箱地址、服务器、端口与密码，邮箱地址不能重复。",
+    mailbox_password_required: "收信服务器或登录信息已更改，请重新输入邮箱密码。",
+    smtp_password_required: "请在高级设置中填写发信密码。",
     mailbox_id_cannot_change: "邮箱标识不能修改，请重新打开配置。",
     mailbox_save_failed: "服务端未能保存配置，请稍后重试。",
     invalid_origin: "页面来源校验失败，请重新打开应用后重试。",
     authorization_service_unavailable: "授权服务暂时不可用，请稍后重试。",
     not_found: "邮箱配置已不存在，请刷新列表。",
     smtp_not_configured: "请在高级设置中填写发信服务器。",
-    mailbox_auth_failed: "邮箱拒绝登录，请确认已开启 IMAP，并检查客户端专用密码。",
+    mailbox_auth_failed: "邮箱拒绝登录，请检查服务是否开启、用户名和客户端专用密码。",
     imap_test_failed: "无法连接或读取收件箱，请检查收信服务器、端口和文件夹。",
     smtp_test_failed: "发信失败，请检查 SMTP 服务器、端口和发信凭据。",
+    request_timeout: "请求超时，请刷新状态后确认。",
+    invalid_response: "未收到有效结果，请刷新状态后确认。",
   }[error.message] || "服务暂时不可用，请稍后重试。";
+}
+
+function uncertainResult(error) {
+  return error.name === "TypeError" || ["invalid_response", "request_timeout"].includes(error.message);
 }
 
 function setMailBusy(busy) {
   mailState.busy = busy;
   elements.mailEditor.setAttribute("aria-busy", String(busy));
-  document.querySelectorAll("#mail-form input, #mail-form select, #mail-form button, #mail-account-list button, #mail-back, #mail-add")
+  document.querySelectorAll("#mail-form input, #mail-form select, #mail-form button, #mail-back")
     .forEach((control) => { control.disabled = busy; });
-  elements.mailProvider.disabled = busy;
+  document.querySelectorAll("#mail-account-list button, #mail-add")
+    .forEach((control) => { control.disabled = busy || mailState.loading || mailState.loadFailed; });
+  elements.logoutButton.disabled = busy;
   elements.mailReload.disabled = busy || mailState.loading;
 }
 
@@ -263,12 +338,8 @@ function renderMailAccounts() {
     const empty = document.createElement("div");
     empty.className = "mail-empty";
     const title = document.createElement("strong");
-    title.textContent = mailState.loading ? "正在读取邮箱配置…" : mailState.loadFailed ? "邮箱列表暂时不可用" : "接入你的第一个邮箱";
-    const hint = document.createElement("p");
-    hint.textContent = mailState.loadFailed ? "无法确认已有配置，请刷新重试。" : "腾讯企业邮箱只需填写邮箱地址和密码，服务器参数已自动设置。";
-    empty.append(title, hint);
-    if (!mailState.loading) empty.append(mailState.loadFailed
-      ? mailButton("重新加载", () => loadMailAccounts()) : mailButton("添加邮箱", () => openMailEditor()));
+    title.textContent = mailState.loading ? "正在读取邮箱配置…" : mailState.loadFailed ? "邮箱列表暂时不可用" : "尚未添加邮箱";
+    empty.append(title);
     elements.mailAccountList.append(empty);
     return;
   }
@@ -292,7 +363,7 @@ function renderMailAccounts() {
       sync.textContent = "收信登录被拒绝：请检查客户端访问权限和客户端专用密码";
       sync.classList.add("is-error");
     } else if (account.last_error === "uidvalidity_changed") {
-      sync.textContent = "邮箱文件夹标识已变化，请核对同步配置";
+      sync.textContent = "文件夹标识已变化，同步已暂停。核对文件夹后请重新添加邮箱。";
       sync.classList.add("is-error");
     } else if (account.last_error) {
       sync.textContent = "收信同步异常，请测试收信连接";
@@ -300,7 +371,7 @@ function renderMailAccounts() {
     } else {
       sync.textContent = account.last_success_at ? `上次收信同步：${fullDate(account.last_success_at)}` : "等待首次收信同步";
     }
-    if (account.last_error && account.next_retry_at * 1000 > Date.now()) {
+    if (account.last_error && account.last_error !== "uidvalidity_changed" && account.next_retry_at * 1000 > Date.now()) {
       sync.textContent += ` · 将于 ${new Date(account.next_retry_at * 1000).toLocaleTimeString("zh-CN")} 自动重试`;
     }
     const test = document.createElement("p");
@@ -322,10 +393,10 @@ function renderMailAccounts() {
     summary.textContent = "更多操作";
     const moreActions = document.createElement("div");
     moreActions.className = "mail-more-actions";
-    const send = mailButton("发送测试邮件", () => mailAction(account, "send"));
     const remove = mailButton("删除邮箱", () => mailAction(account, "delete"));
     remove.classList.add("mail-delete");
-    moreActions.append(send, remove);
+    if (account.smtp_host) moreActions.append(mailButton("发送测试邮件", () => mailAction(account, "send")));
+    moreActions.append(remove);
     more.append(summary, moreActions);
     actions.append(more);
     card.append(heading, detail, sync, test, actions);
@@ -337,14 +408,14 @@ async function loadMailAccounts({ clearNotice = true } = {}) {
   const version = ++mailState.loadVersion;
   mailState.loading = true;
   mailState.loadFailed = false;
-  elements.mailReload.disabled = true;
+  setMailBusy(mailState.busy);
   elements.mailAccountList.setAttribute("aria-busy", "true");
   if (clearNotice) mailNotice();
   if (!mailState.accounts.length) renderMailAccounts();
   try {
     const body = await mailRequest("v1/mailboxes/config");
     if (version !== mailState.loadVersion) return false;
-    mailState.accounts = body.mailboxes || [];
+    mailState.accounts = body.mailboxes;
     mailState.loading = false;
     renderMailAccounts();
     return true;
@@ -352,14 +423,15 @@ async function loadMailAccounts({ clearNotice = true } = {}) {
     if (version === mailState.loadVersion && error.message !== "unauthorized") {
       mailState.loading = false;
       mailState.loadFailed = true;
+      mailState.accounts = [];
       renderMailAccounts();
-      mailNotice("邮箱配置读取失败，请点击“刷新状态”重试。", "error");
+      mailNotice(`邮箱配置读取失败。${mailboxReason(error)}`, "error");
     }
     return false;
   } finally {
     if (version === mailState.loadVersion) {
       mailState.loading = false;
-      elements.mailReload.disabled = mailState.busy;
+      setMailBusy(mailState.busy);
       elements.mailAccountList.setAttribute("aria-busy", "false");
     }
   }
@@ -377,7 +449,8 @@ function closeMailEditor(restoreFocus = true) {
   elements.mailHeadingActions.hidden = false;
   elements.mailSettingsView.scrollTop = 0;
   elements.mailForm.reset();
-  elements.mailForm.elements.password.type = "password";
+  elements.mailForm.elements.id.value = "";
+  setPasswordVisible(false);
   mailState.editingId = null;
   mailState.dirty = false;
   mailError();
@@ -393,9 +466,8 @@ function updateMailProvider({ resetServer = false } = {}) {
     fields.smtp_host.value = "";
   }
   fields.smtp_host.placeholder = custom ? "仅在需要测试发信时填写" : "自动使用 smtp.exmail.qq.com";
-  elements.mailDefaultsHint.textContent = custom
-    ? "填入服务商提供的 IMAP 服务器，使用 TLS 安全连接。默认只接收新增邮件。"
-    : "已自动设置腾讯企业邮箱服务器。默认只接收接入后的新邮件。";
+  elements.mailDefaultsHint.textContent = custom ? "请输入邮箱服务商提供的 IMAP 服务器。" : "";
+  elements.mailDefaultsHint.hidden = !custom;
 }
 
 function updateMailHistoryWarning() {
@@ -403,7 +475,11 @@ function updateMailHistoryWarning() {
 }
 
 function openMailEditor(account = null) {
-  if (mailState.busy || !confirmMailDiscard()) return;
+  if (!state.user || mailState.busy || mailState.loading || mailState.loadFailed || !confirmMailDiscard()) return;
+  if (!account && mailState.accounts.length >= 100) {
+    mailNotice("已添加 100 个邮箱，请先移除不再使用的配置。", "error");
+    return;
+  }
   mailState.editingId = account?.id || null;
   elements.mailForm.reset();
   const fields = elements.mailForm.elements;
@@ -414,23 +490,23 @@ function openMailEditor(account = null) {
         elements.mailForm.elements[name].value = value;
       }
     }
+    // Preserve the default linkage when the address is changed.
+    if (account.username === account.address) fields.username.value = "";
   }
   elements.mailProvider.value = account && account.host !== "imap.exmail.qq.com" ? "custom" : "exmail";
   fields.password.required = !account?.password_set;
-  fields.password.type = "password";
-  fields.password.placeholder = account?.password_set ? "已设置，留空沿用现有密码" : "输入邮箱密码或客户端专用密码";
-  elements.mailPasswordToggle.textContent = "显示";
-  elements.mailPasswordToggle.setAttribute("aria-label", "显示密码");
-  elements.mailPasswordToggle.setAttribute("aria-pressed", "false");
+  fields.password.placeholder = account?.password_set ? "留空沿用原密码" : "输入邮箱密码或客户端专用密码";
+  fields.smtp_password.placeholder = account?.smtp_password_set ? "留空沿用原发信密码" : "自定义发信服务器需单独填写";
+  setPasswordVisible(false);
   elements.mailPasswordHint.textContent = account?.password_set
-    ? "密码已安全保存。需要更换时填写新密码，留空沿用原值。"
-    : "已开启安全登录的邮箱，请使用客户端专用密码，并确认已开启 IMAP。";
+    ? "更换服务器或登录账号时，请重新输入密码。"
+    : "已开启安全登录的邮箱，请使用客户端专用密码。";
   elements.mailAdvanced.open = false;
   const customized = account && (account.port !== 993 || account.folder !== "INBOX"
     || account.username !== account.address || account.start_from !== "latest"
     || account.smtp_port !== 465 || account.smtp_security !== "ssl" || account.smtp_username
     || account.smtp_password_set || (account.smtp_host && account.smtp_host !== "smtp.exmail.qq.com"));
-  elements.mailAdvancedHint.textContent = customized ? "已有自定义参数，已保留" : "端口、收件文件夹与发信参数，通常无需修改";
+  elements.mailAdvancedHint.textContent = customized ? "已自定义" : "端口、文件夹和发信设置";
   updateMailProvider();
   updateMailHistoryWarning();
   elements.mailEditorTitle.textContent = account ? "编辑邮箱" : "添加邮箱";
@@ -448,7 +524,7 @@ function openMailEditor(account = null) {
 }
 
 async function mailAction(account, action) {
-  if (mailState.busy) return;
+  if (!state.user || mailState.busy || mailState.loading) return;
   if (action === "delete" && !window.confirm(`确定删除 ${account.address} 的邮箱配置？已接收邮件仍会保留。`)) return;
   if (action === "send" && !window.confirm(`将向 ${account.address} 发送一封测试邮件，是否继续？`)) return;
   setMailBusy(true);
@@ -472,7 +548,10 @@ async function mailAction(account, action) {
     }
   } catch (error) {
     if (error.message !== "unauthorized") {
-      const message = `${action === "delete" ? "删除" : action === "receive" ? "收信测试" : "发信测试"}失败：${mailboxReason(error)}`;
+      const label = action === "delete" ? "删除" : action === "receive" ? "收信测试" : "发信测试";
+      const message = uncertainResult(error)
+        ? (action === "send" ? "无法确认发信结果，请先检查收件箱。" : `无法确认${label}结果，请刷新状态。`)
+        : `${label}失败。${mailboxReason(error)}`;
       if (action !== "delete") mailState.testResults.set(account.id, { ok: false, message });
       renderMailAccounts();
       mailNotice(`${account.address}：${message}`, "error");
@@ -482,12 +561,9 @@ async function mailAction(account, action) {
 
 elements.mailSettingsNav.addEventListener("click", showMailSettings);
 elements.inboxNav.addEventListener("click", () => {
-  if (mailState.busy || !confirmMailDiscard()) return;
+  if (!state.user || mailState.busy || !confirmMailDiscard()) return;
   closeMailEditor(false);
-  elements.mailSettingsView.hidden = true;
-  elements.inboxView.hidden = false;
-  elements.mailSettingsNav.classList.remove("is-active");
-  elements.inboxNav.classList.add("is-active");
+  setActiveView(false);
   startAutoRefresh();
   fetchMessages({ quiet: true });
 });
@@ -504,13 +580,14 @@ elements.mailForm.elements.start_from.addEventListener("change", updateMailHisto
 elements.mailForm.addEventListener("invalid", (event) => {
   if (elements.mailAdvanced.contains(event.target)) elements.mailAdvanced.open = true;
 }, true);
-elements.mailPasswordToggle.addEventListener("click", () => {
-  const show = elements.mailForm.elements.password.type === "password";
+function setPasswordVisible(show) {
   elements.mailForm.elements.password.type = show ? "text" : "password";
   elements.mailPasswordToggle.textContent = show ? "隐藏" : "显示";
   elements.mailPasswordToggle.setAttribute("aria-label", show ? "隐藏密码" : "显示密码");
   elements.mailPasswordToggle.setAttribute("aria-pressed", String(show));
-});
+}
+elements.mailPasswordToggle.addEventListener("click", () =>
+  setPasswordVisible(elements.mailForm.elements.password.type === "password"));
 window.addEventListener("beforeunload", (event) => {
   if (!mailState.dirty && !mailState.busy) return;
   event.preventDefault();
@@ -518,22 +595,38 @@ window.addEventListener("beforeunload", (event) => {
 });
 elements.mailForm.addEventListener("submit", async (event) => {
   event.preventDefault();
-  if (mailState.busy) return;
+  if (!state.user || mailState.busy || mailState.loading) return;
   mailError();
+  const fields = elements.mailForm.elements;
   const data = Object.fromEntries(new FormData(elements.mailForm));
   data.id = mailState.editingId || data.id;
   data.port = Number(data.port);
   data.smtp_port = Number(data.smtp_port);
   for (const name of ["address", "host", "smtp_host"]) data[name] = data[name].trim();
+  data.address = data.address.replace(/@.*/, (domain) => domain.toLowerCase());
+  if (!data.host) {
+    mailError("请输入收信服务器地址。");
+    fields.host.focus();
+    return;
+  }
+  if (!data.folder.trim() || /[^ -~]|["\\]/.test(data.folder)) {
+    mailError("请填写有效的收件文件夹。中文文件夹请使用 IMAP 编码名称。");
+    elements.mailAdvanced.open = true;
+    fields.folder.focus();
+    return;
+  }
   if (mailState.accounts.some((account) => account.id !== mailState.editingId && account.address === data.address)) {
     mailError("此邮箱已添加，请返回列表编辑现有配置。");
     elements.mailForm.elements.address.focus();
     return;
   }
   const testReceive = event.submitter !== elements.mailSaveOnly;
+  const submitter = testReceive ? elements.mailSave : elements.mailSaveOnly;
+  const label = submitter.textContent;
   setMailBusy(true);
-  elements.mailSave.textContent = "正在保存…";
+  submitter.textContent = "正在保存…";
   let saved = false;
+  let focusAfter = null;
   try {
     const path = mailState.editingId ? `v1/mailboxes/config/${encodeURIComponent(mailState.editingId)}` : "v1/mailboxes/config";
     const body = await mailRequest(path, { method: mailState.editingId ? "PUT" : "POST",
@@ -542,13 +635,14 @@ elements.mailForm.addEventListener("submit", async (event) => {
     mailState.loadVersion += 1;
     mailState.loading = false;
     mailState.editingId = data.id;
-    mailState.accounts = body.mailboxes || [];
+    mailState.accounts = body.mailboxes;
     mailState.testResults.delete(data.id);
     mailState.dirty = false;
-    elements.mailForm.elements.password.value = "";
-    elements.mailForm.elements.password.required = false;
-    elements.mailForm.elements.password.placeholder = "已设置，留空沿用现有密码";
-    elements.mailForm.elements.smtp_password.value = "";
+    fields.password.value = "";
+    fields.password.required = false;
+    fields.password.placeholder = "留空沿用原密码";
+    fields.smtp_password.value = "";
+    if (fields.password.type !== "password") setPasswordVisible(false);
     if (testReceive) {
       elements.mailSave.textContent = "正在测试收信…";
       await mailRequest(`v1/mailboxes/config/${encodeURIComponent(data.id)}/test/receive`, { method: "POST" });
@@ -559,22 +653,31 @@ elements.mailForm.addEventListener("submit", async (event) => {
     if (refreshed) mailNotice(testReceive ? "配置已保存，收信测试通过。新邮件将自动同步到收件箱。"
       : "配置已保存，尚未测试连接。可在列表中点击“测试收信”。", "success");
     else if (state.user) mailNotice(`配置已保存${testReceive ? "，收信测试通过" : "，尚未测试连接"}。同步状态读取失败，请刷新状态重试。`, "error");
-    if (state.user) elements.mailAdd.focus();
+    if (state.user) focusAfter = elements.mailAdd;
   } catch (error) {
     if (error.message !== "unauthorized") {
-      const message = `${saved ? "配置已保存，但收信测试失败" : "配置未保存"}：${mailboxReason(error)}`;
+      const prefix = saved ? "配置已保存，收信测试未通过"
+        : uncertainResult(error) ? "无法确认配置是否已保存" : "配置未保存";
+      const message = `${prefix}。${mailboxReason(error)}`;
       if (saved) {
         mailState.testResults.set(data.id, { ok: false, message });
         renderMailAccounts();
         elements.mailEditorTitle.textContent = "编辑邮箱";
-        elements.mailPasswordHint.textContent = "配置已保存。请检查客户端专用密码，填写新密码后再次保存并测试。";
+        elements.mailPasswordHint.textContent = "更换服务器或登录账号时，请重新输入密码。";
+      }
+      if (error.message === "smtp_password_required") {
+        elements.mailAdvanced.open = true;
+        focusAfter = fields.smtp_password;
+      } else if (error.message === "mailbox_password_required" || error.message === "mailbox_auth_failed") {
+        focusAfter = fields.password;
       }
       mailError(message);
       elements.mailFormError.scrollIntoView({ block: "nearest" });
     }
   } finally {
-    elements.mailSave.textContent = "保存并测试收信";
+    submitter.textContent = label;
     setMailBusy(false);
+    if (state.user) focusAfter?.focus();
   }
 });
 
@@ -625,23 +728,47 @@ function filteredMessages() {
       .toLocaleLowerCase("zh-CN").includes(query));
 }
 
-function selectMessage(id, openMobile = false) {
-  state.selectedId = id;
-  renderList();
+function markSelected(button, selected) {
+  button.classList.toggle("is-selected", selected);
+  button.setAttribute("aria-selected", String(selected));
+  button.tabIndex = selected ? 0 : -1;
+}
+
+function selectMessage(button, openMobile = false) {
+  const previous = elements.messageList.querySelector(".is-selected");
+  if (previous) markSelected(previous, false);
+  if (previous !== button) elements.detailPanel.scrollTop = 0;
+  state.selectedId = Number(button.dataset.messageId);
+  state.reading = true;
+  markSelected(button, true);
   renderDetail();
   if (openMobile && window.matchMedia("(max-width: 760px)").matches) {
     document.body.classList.add("detail-open");
     elements.backButton.focus();
-  }
+  } else button.focus();
 }
+
+elements.messageList.addEventListener("keydown", (event) => {
+  const item = event.target.closest(".message-item");
+  if (!item || event.altKey || event.ctrlKey || event.metaKey) return;
+  const next = {
+    ArrowDown: item.nextElementSibling,
+    ArrowUp: item.previousElementSibling,
+    Home: elements.messageList.firstElementChild,
+    End: elements.messageList.lastElementChild,
+  }[event.key];
+  if (next === undefined) return;
+  event.preventDefault();
+  if (next) selectMessage(next);
+});
 
 function buildMessageItem(message) {
   const button = document.createElement("button");
   button.type = "button";
   button.className = "message-item";
   button.setAttribute("role", "option");
-  button.setAttribute("aria-selected", String(message.id === state.selectedId));
-  if (message.id === state.selectedId) button.classList.add("is-selected");
+  button.dataset.messageId = message.id;
+  markSelected(button, message.id === state.selectedId);
 
   const avatar = document.createElement("span");
   avatar.className = "message-avatar";
@@ -669,46 +796,86 @@ function buildMessageItem(message) {
   head.append(identity, time);
   const preview = document.createElement("span");
   preview.className = "message-preview";
-  preview.textContent = message.verification_code
-    ? `验证码 ${message.verification_code} · ${message.content}`
-    : message.content;
+  const withoutTag = (text) => {
+    const prefix = `【${message.tag}】`;
+    return message.tag && text.startsWith(prefix) ? text.slice(prefix.length).trimStart() : text;
+  };
+  const content = withoutTag(message.content);
+  const code = message.verification_code;
+  // Keep short codes visible without repeating the same code and tag in one line.
+  preview.textContent = code && !content.slice(0, 16 + code.length).includes(code)
+    ? [`验证码 ${code}`, content.replace(code, "…")].filter(Boolean).join(" · ")
+    : content;
   main.append(head);
   if (message.message_type === "email") {
     const recipient = document.createElement("span");
     recipient.className = "message-preview";
-    recipient.textContent = `邮件 · ${message.recipient} · ${message.subject || "无主题"}`;
+    recipient.textContent = `邮件 · ${message.recipient} · ${withoutTag(message.subject || "") || "无主题"}`;
     main.append(recipient);
   }
-  main.append(preview);
+  if (preview.textContent) main.append(preview);
 
   const chevron = document.createElement("span");
   chevron.className = "message-chevron";
   chevron.append(chevronIcon());
   button.append(avatar, main, chevron);
-  button.addEventListener("click", () => selectMessage(message.id, true));
+  button.addEventListener("click", () => selectMessage(button, true));
   return button;
 }
 
-function renderList() {
-  const messages = filteredMessages();
-  elements.messageList.replaceChildren(...messages.map(buildMessageItem));
-  elements.messageList.hidden = messages.length === 0;
-  elements.listEmpty.hidden = messages.length !== 0;
+function renderListStatus() {
+  const count = elements.messageList.childElementCount;
+  const total = state.messages.length;
   const queryActive = Boolean(elements.searchInput.value.trim());
-  elements.listEmpty.querySelector("strong").textContent = queryActive ? "没有匹配结果" : "暂无消息";
-  elements.listEmpty.querySelector("span").textContent = queryActive ? "请尝试其他邮箱、号码或关键词" : "收到新短信或邮件后会自动出现在这里";
-  elements.listFooter.textContent = queryActive ? `找到 ${messages.length} 条` : `共 ${state.messages.length} 条`;
-  elements.loadMore.hidden = !state.hasMore || queryActive;
+  elements.messageList.hidden = count === 0;
+  elements.messageList.setAttribute("aria-busy", String(state.loading));
+  elements.listEmpty.hidden = count !== 0;
+  let title = "暂无消息";
+  let hint = elements.autoRefresh.checked ? "有新消息时会自动显示" : "点击刷新查看新消息";
+  if (state.loading && !total) {
+    title = "正在读取消息…";
+    hint = "";
+  } else if (state.loadFailed && !total) {
+    title = "消息读取失败";
+    hint = "请点击刷新重试";
+  } else if (queryActive) {
+    title = "没有匹配结果";
+    hint = state.hasMore ? "可继续加载更早的消息" : "请尝试其他关键词";
+  }
+  elements.listEmpty.querySelector("strong").textContent = title;
+  elements.listEmpty.querySelector("span").textContent = hint;
+  const parts = [`已加载 ${total} 条`];
+  if (queryActive) parts.push(`匹配 ${count} 条`);
+  if (state.loadFailed) parts.push("加载失败，请重试");
+  else if (state.hasNewer) parts.push("有新消息");
+  else if (state.loading && !total) parts[0] = "正在加载…";
+  const summary = parts.join(" · ");
+  if (elements.listFooter.textContent !== summary) elements.listFooter.textContent = summary;
+  elements.loadMore.hidden = !state.hasMore;
+  elements.loadMore.disabled = state.loading && !state.refreshing;
+  elements.loadMore.textContent = queryActive ? "继续加载并搜索" : "加载更多";
+  elements.refreshLabel.textContent = state.hasNewer ? "查看新消息" : "刷新";
+  elements.refreshButton.classList.toggle("has-newer", state.hasNewer);
 }
 
 function renderDetail() {
   const selected = state.messages.find((message) => message.id === state.selectedId);
+  const currentId = String(selected?.id ?? "");
+  if (elements.detailCard.dataset.messageId !== currentId) clearCopyFeedback();
+  elements.detailCard.dataset.messageId = currentId;
   elements.detailEmpty.hidden = Boolean(selected);
   elements.detailCard.hidden = !selected;
-  if (!selected) return;
+  if (!selected) {
+    for (const field of [elements.detailTag, elements.detailSender, elements.detailSubject,
+      elements.detailContent, elements.detailCode, elements.detailTime, elements.detailPhone,
+      elements.detailSim, elements.detailDevice, elements.detailVersion]) field.textContent = "";
+    document.body.classList.remove("detail-open");
+    return;
+  }
   elements.detailTagRow.hidden = !selected.tag;
   elements.detailTag.textContent = selected.tag || "";
   elements.detailSender.textContent = selected.sender || "未知发送方";
+  elements.copySender.disabled = !selected.sender;
   const isEmail = selected.message_type === "email";
   elements.subjectRow.hidden = !isEmail;
   elements.detailSubject.textContent = selected.subject || "无主题";
@@ -729,15 +896,31 @@ function renderDetail() {
 }
 
 function render() {
-  if (state.selectedId === null && state.messages.length) state.selectedId = state.messages[0].id;
-  renderList();
+  const list = elements.messageList;
+  const messages = filteredMessages();
+  if (!messages.some((message) => message.id === state.selectedId)) {
+    state.selectedId = messages[0]?.id ?? null;
+    elements.detailPanel.scrollTop = 0;
+  }
+  const focused = list.contains(document.activeElement);
+  list.replaceChildren(...messages.map(buildMessageItem));
+  renderListStatus();
+  if (focused) list.querySelector(".is-selected")?.focus({ preventScroll: true });
   renderDetail();
 }
 
 async function copyText(value, successMessage) {
+  const user = state.user;
+  if (!value || !user) return;
+  const attempt = ++copyAttempt;
+  const isCurrent = () => state.user === user && copyAttempt === attempt;
+  let timer;
   try {
     if (navigator.clipboard && window.isSecureContext) {
-      await navigator.clipboard.writeText(value);
+      await Promise.race([
+        navigator.clipboard.writeText(value),
+        new Promise((_, reject) => { timer = window.setTimeout(reject, 2000); }),
+      ]);
     } else {
       const textarea = document.createElement("textarea");
       textarea.value = value;
@@ -745,102 +928,159 @@ async function copyText(value, successMessage) {
       textarea.style.position = "fixed";
       textarea.style.opacity = "0";
       document.body.append(textarea);
-      textarea.select();
-      if (!document.execCommand("copy")) throw new Error("copy_failed");
-      textarea.remove();
+      const focused = document.activeElement;
+      try {
+        textarea.select();
+        if (!document.execCommand("copy")) throw new Error("copy_failed");
+      } finally {
+        textarea.remove();
+        focused?.focus({ preventScroll: true });
+      }
     }
-    showToast(successMessage);
+    if (isCurrent()) showToast(successMessage, "copy");
   } catch {
-    showToast("复制失败，请手动复制");
+    if (isCurrent()) {
+      const source = value === elements.detailCode.textContent ? elements.detailCode : elements.detailSender;
+      if (value === source.textContent) window.getSelection?.()?.selectAllChildren(source);
+      showToast("复制失败，请手动复制", "copy");
+    }
+  } finally {
+    window.clearTimeout(timer);
   }
 }
 
+function resetListScroll() {
+  elements.messageList.scrollTop = 0;
+  elements.inboxPanel.scrollTop = 0;
+}
+
+function readingHistory() {
+  return state.reading || state.messages.length > PAGE_SIZE || elements.searchInput.value.trim() !== ""
+    || elements.inboxPanel.scrollTop > 0 || elements.messageList.scrollTop > 0 || elements.detailPanel.scrollTop > 0
+    || elements.messageList.contains(document.activeElement) || elements.detailPanel.contains(document.activeElement);
+}
+
 async function fetchMessages({ append = false, quiet = false } = {}) {
-  if (state.loading && (append || quiet)) return false;
+  if (!state.user || (state.loading && (quiet || (append && !state.refreshing)))) return false;
   state.requestController?.abort();
   const controller = new AbortController();
   state.requestController = controller;
   state.loading = true;
+  state.refreshing = quiet;
+  state.loadFailed = false;
+  renderListStatus();
   if (!quiet) elements.refreshButton.classList.add("is-loading");
-  const beforeId = append && state.messages.length ? state.messages[state.messages.length - 1].id : null;
+  const beforeId = append ? state.messages.at(-1)?.id : null;
+  const newest = state.messages[0]?.id;
+  const afterId = quiet && readingHistory() ? newest : null;
   try {
-    const response = await fetch(apiUrl(beforeId), { cache: "no-store", signal: controller.signal });
-    if (response.status === 401) throw new Error("unauthorized");
-    if (!response.ok) throw new Error(`http_${response.status}`);
-    const payload = await response.json();
+    const payload = await requestJson(apiUrl({ beforeId, afterId }), { controller });
     if (controller !== state.requestController || !state.user) return false;
-    const incoming = Array.isArray(payload.messages) ? payload.messages : [];
-    if (append) {
-      const existing = new Set(state.messages.map((message) => message.id));
-      state.messages.push(...incoming.filter((message) => !existing.has(message.id)));
+    if (!Array.isArray(payload.messages)) throw new Error("invalid_response");
+    const incoming = payload.messages.slice(0, PAGE_SIZE);
+    if (beforeId) {
+      state.messages.push(...incoming.filter((message) => message.id < beforeId));
+      state.hasMore = payload.messages.length > PAGE_SIZE;
+      render();
+    } else if (quiet && newest && (afterId || readingHistory())) {
+      // A selection may also have been made while the first-page request was in flight.
+      state.hasNewer = incoming.some((message) => message.id > newest);
     } else {
-      state.messages = incoming;
-      if (!state.messages.some((message) => message.id === state.selectedId)) {
-        state.selectedId = state.messages.length ? state.messages[0].id : null;
+      state.hasNewer = false;
+      state.hasMore = payload.messages.length > PAGE_SIZE;
+      if (!quiet || incoming[0]?.id !== newest) {
+        state.messages = incoming;
+        state.reading = false;
+        state.selectedId = null;
+        resetListScroll();
+        render();
       }
     }
-    state.hasMore = incoming.length === PAGE_SIZE;
     setServiceState(true);
-    render();
+    updateRecipients();
     if (!append) fetchMailboxStatus();
     return true;
   } catch (error) {
     if (error.name === "AbortError" || controller !== state.requestController) return false;
     if (error.message === "unauthorized") {
-      showLogin("登录已过期，请重新通过统一认证登录");
+      showLogin("登录已过期，请重新登录");
     } else {
+      state.loadFailed = true;
       setServiceState(false);
-      if (!quiet) showToast("连接服务失败，请稍后重试");
+      if (!quiet) showToast(error.message === "authorization_service_unavailable"
+        ? "授权服务暂时不可用，请稍后刷新" : "消息读取失败，请重试");
     }
     return false;
   } finally {
     if (controller === state.requestController) {
       state.loading = false;
+      state.refreshing = false;
+      state.requestController = null;
       elements.refreshButton.classList.remove("is-loading");
+      renderListStatus();
     }
   }
 }
 
+function updateRecipients() {
+  const filter = elements.recipientFilter;
+  const selected = filter.value;
+  const addresses = new Set(state.mailboxAddresses);
+  for (const message of state.messages) {
+    if (message.recipient) addresses.add(message.recipient);
+  }
+  if (selected) addresses.add(selected);
+  const sorted = [...addresses].sort();
+  if (filter.options.length === sorted.length + 1 &&
+      sorted.every((address, index) => filter.options[index + 1].value === address)) return;
+  filter.replaceChildren(new Option("全部邮箱", ""), ...sorted.map((address) => new Option(address, address)));
+  filter.value = selected;
+}
+
+function stopMailboxStatus() {
+  state.statusController?.abort();
+  state.statusController = null;
+}
+
 async function fetchMailboxStatus() {
+  // Polling must not restart a slow status request before it can finish.
+  if (elements.inboxView.hidden || state.statusController) return;
+  const controller = new AbortController();
+  state.statusController = controller;
   try {
-    const response = await fetch(relativeUrl("v1/mailboxes"), { cache: "no-store" });
-    if (!response.ok) throw new Error("mailbox_status_failed");
-    const payload = await response.json();
-    if (!state.user) return;
-    const accounts = payload.mailboxes || [];
-    const selected = elements.recipientFilter.value;
-    const addresses = new Set(accounts.map((account) => account.address));
-    state.messages.filter((message) => message.recipient).forEach((message) => addresses.add(message.recipient));
-    if (selected) addresses.add(selected);
-    elements.recipientFilter.replaceChildren(new Option("全部邮箱", ""),
-      ...[...addresses].sort().map((address) => new Option(address, address)));
-    elements.recipientFilter.value = selected;
+    const payload = await requestJson(relativeUrl("v1/mailboxes"), { controller });
+    if (!state.user || controller !== state.statusController) return;
+    const accounts = payload.mailboxes;
+    state.mailboxAddresses = accounts.map((account) => account.address);
+    updateRecipients();
     elements.mailboxStatus.hidden = !accounts.length;
     const failed = accounts.filter((account) => account.last_error).length;
     const pending = accounts.filter((account) => !account.last_success_at && !account.last_error).length;
-    const skipped = accounts.reduce((sum, account) => sum + account.skipped_count, 0);
-    elements.mailboxStatus.textContent = `${accounts.length} 个邮箱 · ${failed ? `${failed} 个同步异常` : pending ? `${pending} 个等待首次同步` : "同步正常"}${skipped ? ` · 已跳过 ${skipped} 封超大邮件` : ""}`;
-  } catch {
-    if (!state.user) return;
+    const skipped = accounts.reduce((sum, account) => sum + (account.skipped_count || 0), 0);
+    const parts = [`${accounts.length} 个邮箱`];
+    if (failed) parts.push(`${failed} 个同步异常`);
+    if (pending) parts.push(`${pending} 个等待首次同步`);
+    if (!pending && !failed) parts.push("同步正常");
+    if (skipped) parts.push(`已跳过 ${skipped} 封超大邮件`);
+    elements.mailboxStatus.classList.toggle("is-error", failed > 0);
+    elements.mailboxStatus.textContent = parts.join(" · ");
+  } catch (error) {
+    if (!state.user || controller !== state.statusController) return;
+    if (error.message === "unauthorized") {
+      showLogin("登录已过期，请重新登录");
+      return;
+    }
+    elements.mailboxStatus.classList.add("is-error");
     elements.mailboxStatus.hidden = false;
     elements.mailboxStatus.textContent = "邮箱同步状态暂时不可用";
-  }
-}
-
-async function checkSession() {
-  try {
-    const response = await fetch(relativeUrl("auth/session"), { cache: "no-store" });
-    if (!response.ok) return null;
-    const payload = await response.json();
-    return payload.user ? payload : null;
-  } catch {
-    return null;
+  } finally {
+    if (controller === state.statusController) state.statusController = null;
   }
 }
 
 function startAutoRefresh() {
   stopAutoRefresh();
-  if (!elements.autoRefresh.checked) return;
+  if (!state.user || elements.inboxView.hidden || !elements.autoRefresh.checked) return;
   state.refreshTimer = window.setInterval(() => fetchMessages({ quiet: true }), REFRESH_INTERVAL_MS);
 }
 
@@ -856,26 +1096,42 @@ elements.feishuLogin.addEventListener("click", () => {
 });
 
 elements.logoutButton.addEventListener("click", async () => {
+  const user = state.user;
+  if (!user || mailState.busy || !confirmMailDiscard()) return;
+  setMailBusy(true);
   try {
-    const response = await fetch(relativeUrl("auth/logout"), { method: "POST" });
-    if (!response.ok) throw new Error(`http_${response.status}`);
-    showLogin();
-  } catch {
-    showToast("退出失败，授权服务暂时不可用，请稍后重试");
+    await requestJson(relativeUrl("auth/logout"), { method: "POST" });
+    if (state.user === user) showLogin();
+  } catch (error) {
+    if (state.user !== user) return;
+    if (error.message === "unauthorized") showLogin();
+    else showToast("退出失败，请稍后重试");
+  } finally {
+    if (state.user === user) setMailBusy(false);
   }
 });
 elements.refreshButton.addEventListener("click", () => fetchMessages());
-elements.autoRefresh.addEventListener("change", startAutoRefresh);
-elements.searchInput.addEventListener("input", render);
+elements.autoRefresh.addEventListener("change", () => {
+  startAutoRefresh();
+  renderListStatus();
+});
+elements.searchInput.addEventListener("input", () => {
+  resetListScroll();
+  render();
+});
 function reloadFilteredMessages() {
   state.messages = [];
   state.selectedId = null;
   state.hasMore = false;
+  state.hasNewer = false;
+  state.reading = false;
+  state.loadFailed = false;
+  resetListScroll();
   render();
   fetchMessages();
 }
 elements.messageType.addEventListener("change", () => {
-  if (elements.messageType.value === "sms") elements.recipientFilter.value = "";
+  if (elements.messageType.value !== "email") elements.recipientFilter.value = "";
   reloadFilteredMessages();
 });
 elements.recipientFilter.addEventListener("change", () => {
@@ -884,6 +1140,7 @@ elements.recipientFilter.addEventListener("change", () => {
 });
 elements.loadMore.addEventListener("click", () => fetchMessages({ append: true }));
 elements.backButton.addEventListener("click", () => {
+  clearCopyFeedback();
   document.body.classList.remove("detail-open");
   const selected = elements.messageList.querySelector(".is-selected");
   if (selected) selected.focus();
@@ -893,14 +1150,27 @@ elements.copySender.addEventListener("click", () =>
 elements.detailCode.addEventListener("click", () =>
   copyText(elements.detailCode.textContent, "验证码已复制"));
 
+// Clear private data before a history snapshot and verify every restored page.
+window.addEventListener("pagehide", () => showLogin());
 window.addEventListener("pageshow", async () => {
+  const version = ++state.sessionVersion;
   const query = new URLSearchParams(window.location.search);
-  const loginError = query.get("login_error") ? "当前账号未获得本应用访问权限" : "";
+  const loginErrors = new Map([
+    ["access_denied", "当前账号无权访问，请联系管理员开通权限。"],
+    ["expired", "登录链接已失效，请重新登录。"],
+    ["unavailable", "登录服务暂时不可用，请稍后重试。"],
+  ]);
+  const loginError = query.has("login_error")
+    ? loginErrors.get(query.get("login_error")) || "登录失败，请重试。" : "";
   if (query.has("login_error")) window.history.replaceState({}, "", window.location.pathname);
-  const session = await checkSession();
-  if (!session) {
-    showLogin(loginError);
-    return;
+  setLoginLoading(true);
+  try {
+    const session = await requestJson(relativeUrl("auth/session"));
+    if (version !== state.sessionVersion) return;
+    if (!session.user) throw new Error("invalid_response");
+    showInbox(session.user);
+  } catch (error) {
+    if (version !== state.sessionVersion) return;
+    showLogin(error.message === "unauthorized" ? loginError : "暂时无法确认登录状态，请稍后刷新");
   }
-  showInbox(session.user);
-}, { once: true });
+});

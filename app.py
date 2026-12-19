@@ -4,6 +4,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -11,16 +12,18 @@ import sqlite3
 import sys
 import threading
 import time
+from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from http import HTTPStatus
-from http.cookies import SimpleCookie
+from http.client import HTTPException
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from central_auth import (
     CentralAuthError,
@@ -43,6 +46,9 @@ OAUTH_STATE_SECONDS = 5 * 60
 MAX_OAUTH_TRANSACTIONS = 2048
 REFRESH_SKEW_SECONDS = 60
 MESSAGE_DEDUPLICATION_WINDOW_SECONDS = 60
+MAX_NOTIFICATION_ATTEMPTS = 10
+MAX_SQLITE_ID = 2**63 - 1
+COPY_ID = re.compile(r"[1-9][0-9]{0,17}")
 WEB_ROOT = Path(__file__).with_name("web")
 STATIC_FILES = {
     "/copy": ("copy.html", "text/html; charset=utf-8", "no-store"),
@@ -110,11 +116,28 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _code_candidates(text: str, patterns: tuple[re.Pattern[str], ...]) -> set[str]:
+    candidates = set()
+    for pattern in patterns:
+        for match in pattern.finditer(text):
+            code = match.group(1)
+            if not code.isascii():
+                continue
+            # Dates immediately following an OTP label aren't four-digit codes.
+            if re.fullmatch(r"\d{4}", code) and re.match(
+                r"(?:[-/.]\d{1,2}[-/.]\d{1,2}(?!\d)|年\d{1,2}月\d{1,2}日)", text[match.end(1):match.end(1) + 9]
+            ):
+                continue
+            candidates.add(code)
+    return candidates
+
+
 def extract_verification_code(content: str) -> str:
-    for pattern in _CODE_PATTERNS:
-        match = pattern.search(content)
-        if match:
-            return match.group(1)
+    # Archive passwords retain priority. Never choose arbitrarily between two codes.
+    for patterns in (_CODE_PATTERNS[:2], _CODE_PATTERNS[2:]):
+        candidates = _code_candidates(content, patterns)
+        if candidates:
+            return next(iter(candidates)) if len(candidates) == 1 else ""
     return ""
 
 
@@ -128,7 +151,7 @@ _EMAIL_CODE_LINE = re.compile(r"([A-Za-z0-9]{4,8})[。.!！]?")
 def extract_email_verification_code(subject: str, content: str) -> str:
     """Accept a unique contextual code; do not scan arbitrary numbers in email."""
     text = (subject + "\n" + content).replace("\r\n", "\n").replace("\r", "\n").replace("\u00a0", " ")
-    candidates = {match.group(1) for pattern in _CODE_PATTERNS for match in pattern.finditer(text)}
+    candidates = _code_candidates(text, _CODE_PATTERNS)
     for marker in _EMAIL_VALIDATION_ACTION.finditer(text):
         line = next((line.strip() for line in text[marker.end():].split("\n") if line.strip()), "")
         match = _EMAIL_CODE_LINE.fullmatch(line)
@@ -155,10 +178,14 @@ def extract_message_tag(content: str) -> str:
 
 def identify_platform(url: str) -> str:
     try:
-        parsed = urlsplit((url or "").strip())
-        if parsed.scheme.lower() not in {"http", "https"}:
+        url = (url or "").strip()
+        if any(c in url for c in "\r\n\t"):
             return ""
-        host = (parsed.hostname or "").lower().rstrip(".")
+        parsed = urlsplit(url)
+        if (parsed.scheme not in {"http", "https"} or parsed.username is not None
+                or "\\" in parsed.netloc or parsed.netloc.endswith(":") or parsed.port == 0):
+            return ""
+        host = (parsed.hostname or "").lower().removesuffix(".")
     except ValueError:
         return ""
     return _PLATFORM_HOST_TAGS.get(host, "")
@@ -198,10 +225,11 @@ def open_db(db_path: str):
 
 
 def init_db(db_path: str) -> None:
-    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+    Path(db_path).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with open_db(db_path) as connection:
         connection.execute("PRAGMA journal_mode = WAL")
         connection.execute("PRAGMA synchronous = NORMAL")
+        connection.execute("BEGIN IMMEDIATE")
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS messages (
@@ -250,6 +278,8 @@ def init_db(db_path: str) -> None:
             )
             """
         )
+        if not any(row[1] == "copy_message_id" for row in connection.execute("PRAGMA table_info(oauth_transactions)")):
+            connection.execute("ALTER TABLE oauth_transactions ADD COLUMN copy_message_id TEXT NOT NULL DEFAULT ''")
         connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_oauth_sessions_expiry "
             "ON oauth_sessions(absolute_expires_at, idle_expires_at)"
@@ -265,6 +295,9 @@ def init_db(db_path: str) -> None:
             "lark_push_attempts": "INTEGER NOT NULL DEFAULT 0",
             "lark_pushed_at": "TEXT NOT NULL DEFAULT ''",
             "lark_push_error": "TEXT NOT NULL DEFAULT ''",
+            "lark_next_attempt_at": "INTEGER NOT NULL DEFAULT 0",
+            "dedup_identity": "BLOB",
+            "source_time_us": "INTEGER",
         }
         for column, definition in migrations.items():
             if column not in columns:
@@ -282,6 +315,28 @@ def init_db(db_path: str) -> None:
             "CREATE INDEX IF NOT EXISTS idx_messages_email_identity "
             "ON messages(message_type, recipient, source_message_id)"
         )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_notifications "
+            "ON messages(lark_push_status, lark_next_attempt_at, id) "
+            "WHERE lark_push_status IN ('pending', 'failed')"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_dedup_window "
+            "ON messages(dedup_identity, source_time_us) WHERE message_type != 'email'"
+        )
+        # Backfill in bounded batches, including rows from a previous-version rollback.
+        # The original message keys, timestamps, delivery state and IDs stay unchanged.
+        while True:
+            rows = connection.execute(
+                "SELECT id, message_type, sender, content, source_received_at FROM messages "
+                "WHERE dedup_identity IS NULL AND message_type != 'email' LIMIT 256"
+            ).fetchall()
+            if not rows:
+                break
+            connection.executemany(
+                "UPDATE messages SET dedup_identity = ?, source_time_us = ? WHERE id = ?",
+                ((*_dedup_coordinates(row), row["id"]) for row in rows),
+            )
 
 
 def parse_message(payload: Any) -> dict[str, str]:
@@ -310,11 +365,17 @@ def parse_message(payload: Any) -> dict[str, str]:
                 break
         if value is None:
             value = ""
-        if not isinstance(value, (str, int, float, bool)):
+        if (not isinstance(value, (str, int, float, bool))
+                or (isinstance(value, float) and not math.isfinite(value))):
             raise ValueError(f"{target} must be a scalar value")
-        result[target] = str(value).strip()
+        text = str(value)
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError(f"{target} must be valid Unicode") from None
+        result[target] = text if target in {"content", "sender", "source_received_at"} else text.strip()
 
-    if not result["content"] and not (result["message_type"] == "email" and result["subject"]):
+    if not result["content"].strip() and not (result["message_type"] == "email" and result["subject"]):
         raise ValueError("content is required")
     if len(result["content"]) > MAX_CONTENT_CHARS:
         raise ValueError("content is too long")
@@ -378,26 +439,28 @@ def _parse_source_received_at(value: str) -> datetime | None:
         return None
 
 
-def _source_timestamp_delta_seconds(left: str, right: str) -> float | None:
-    if left == right:
-        return 0.0
-    left_timestamp = _parse_source_received_at(left)
-    right_timestamp = _parse_source_received_at(right)
-    if left_timestamp is None or right_timestamp is None:
-        return None
-    left_aware = left_timestamp.tzinfo is not None
-    right_aware = right_timestamp.tzinfo is not None
-    if left_aware != right_aware:
-        return None
-    if left_aware:
-        left_timestamp = left_timestamp.astimezone(timezone.utc)
-        right_timestamp = right_timestamp.astimezone(timezone.utc)
-    return abs((left_timestamp - right_timestamp).total_seconds())
+def _dedup_coordinates(message: dict[str, str] | sqlite3.Row) -> tuple[bytes | None, int | None]:
+    if message["message_type"] == "email":
+        return None, None
+    source_time = message["source_received_at"]
+    stamp = _parse_source_received_at(source_time)
+    if stamp is None:
+        kind, micros = "literal:" + source_time, 0
+    else:
+        aware = stamp.tzinfo is not None
+        kind = "utc" if aware else "local"
+        # Integer deltas avoid float rounding at 60 s and conversion overflow near year 1/9999.
+        delta = stamp - datetime(1970, 1, 1, tzinfo=timezone.utc if aware else None)
+        micros = (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
+    identity = [message["message_type"], message["sender"], message["content"], kind]
+    encoded = json.dumps(identity, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).digest(), micros
 
 
 def _find_existing_message(
     connection: sqlite3.Connection,
     message: dict[str, str],
+    coordinates: tuple[bytes | None, int | None],
 ) -> sqlite3.Row | None:
     if message["message_type"] == "email":
         return connection.execute(
@@ -405,29 +468,49 @@ def _find_existing_message(
             "WHERE message_type = 'email' AND recipient = ? AND source_message_id = ?",
             (message["recipient"], message["source_message_id"]),
         ).fetchone()
-    candidates = connection.execute(
+    identity, micros = coordinates
+    assert micros is not None
+    window = MESSAGE_DEDUPLICATION_WINDOW_SECONDS * 1_000_000
+    return connection.execute(
         """
-        SELECT id, source_received_at, message_key, lark_push_status
+        SELECT id, message_key, lark_push_status
         FROM messages
-        WHERE message_type = ? AND sender = ? AND content = ?
+        WHERE message_type != 'email' AND dedup_identity = ? AND source_time_us BETWEEN ? AND ?
+          AND message_type = ? AND sender = ? AND content = ?
+        ORDER BY abs(source_time_us - ?), id LIMIT 1
         """,
-        (message["message_type"], message["sender"], message["content"]),
-    ).fetchall()
-    matches: list[tuple[float, int, sqlite3.Row]] = []
-    for candidate in candidates:
-        delta = _source_timestamp_delta_seconds(
-            str(candidate["source_received_at"]),
-            message["source_received_at"],
-        )
-        if delta is not None and delta <= MESSAGE_DEDUPLICATION_WINDOW_SECONDS:
-            matches.append((delta, int(candidate["id"]), candidate))
-    if not matches:
-        return None
-    return min(matches, key=lambda item: (item[0], item[1]))[2]
+        (identity, micros - window, micros + window, message["message_type"],
+         message["sender"], message["content"], micros),
+    ).fetchone()
 
 
 def _base64url_encode(value: bytes) -> str:
     return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
+
+
+class _NoFeishuRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class _NotificationError(RuntimeError):
+    """Only locally generated error categories may be persisted."""
+
+
+def _json_object(raw: bytes) -> dict[str, Any]:
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate_json_key")
+        return result
+
+    def invalid_number(value: str) -> None:
+        raise ValueError("invalid_json_number")
+
+    body = json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid_number)
+    if not isinstance(body, dict):
+        raise ValueError("expected_json_object")
+    return body
 
 
 def _json_request(
@@ -445,13 +528,19 @@ def _json_request(
         request_headers.setdefault("Content-Type", "application/json; charset=utf-8")
     request = Request(url, data=body, headers=request_headers, method=method)
     try:
-        with urlopen(request, timeout=timeout) as response:
-            return json.loads(response.read().decode("utf-8"))
+        with build_opener(_NoFeishuRedirect()).open(request, timeout=timeout) as response:
+            raw = response.read(1024 * 1024 + 1)
+            if len(raw) > 1024 * 1024:
+                raise _NotificationError("upstream_response_too_large")
+            remaining = getattr(response, "length", None)
+            if isinstance(remaining, int) and remaining > 0:
+                raise _NotificationError("upstream_response_incomplete")
+            return _json_object(raw)
     except HTTPError as exc:
-        detail = exc.read(2048).decode("utf-8", "replace")
-        raise RuntimeError(f"upstream_http_{exc.code}: {detail}") from exc
-    except (URLError, TimeoutError, json.JSONDecodeError) as exc:
-        raise RuntimeError(f"upstream_request_failed: {type(exc).__name__}") from exc
+        exc.close()
+        raise _NotificationError(f"upstream_http_{exc.code}") from None
+    except (OSError, HTTPException, ValueError, RecursionError):
+        raise _NotificationError("upstream_request_failed") from None
 
 
 class FeishuClient:
@@ -461,33 +550,45 @@ class FeishuClient:
         self.request_interval = max(request_interval, 0.0)
         self._token = ""
         self._token_expires_at = 0.0
-        self._lock = threading.Lock()
-        self._request_lock = threading.Lock()
-        self._last_request = 0.0
+        self._request_lock = threading.RLock()
+        self._last_request: float | None = None
 
     def _wait_for_request_slot(self) -> None:
+        if self._last_request is None:
+            return
         elapsed = time.monotonic() - self._last_request
-        if self._last_request and elapsed < self.request_interval:
+        if elapsed < self.request_interval:
             time.sleep(self.request_interval - elapsed)
 
-    def _record_request(self) -> None:
-        self._last_request = time.monotonic()
+    def _send(self, url: str, operation: str, **kwargs: Any) -> dict[str, Any]:
+        self._wait_for_request_slot()
+        try:
+            response = _json_request(url, **kwargs)
+        finally:
+            self._last_request = time.monotonic()
+        code = response.get("code") if isinstance(response, dict) else None
+        if type(code) is not int or code != 0:
+            safe_code = code if type(code) is int and abs(code) < 10**10 else "unknown"
+            raise _NotificationError(f"feishu_{operation}_error_{safe_code}")
+        return response
 
     def tenant_access_token(self) -> str:
-        with self._lock:
+        with self._request_lock:
             if self._token and time.time() < self._token_expires_at - 120:
                 return self._token
-            self._wait_for_request_slot()
-            response = _json_request(
+            response = self._send(
                 "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
+                "token",
                 method="POST",
                 payload={"app_id": self.app_id, "app_secret": self.app_secret},
             )
-            self._record_request()
-            if response.get("code") != 0 or not response.get("tenant_access_token"):
-                raise RuntimeError(f"feishu_token_error_{response.get('code', 'unknown')}")
-            self._token = str(response["tenant_access_token"])
-            self._token_expires_at = time.time() + int(response.get("expire", 7200))
+            token = response.get("tenant_access_token")
+            expires_in = response.get("expire", 7200)
+            if (not isinstance(token, str) or not token or not token.isascii() or not token.isprintable()
+                    or " " in token or type(expires_in) is not int or not 0 < expires_in < 2**31):
+                raise _NotificationError("feishu_token_invalid_response")
+            self._token = token
+            self._token_expires_at = time.time() + expires_in
             return self._token
 
     def request(
@@ -500,24 +601,19 @@ class FeishuClient:
     ) -> dict[str, Any]:
         with self._request_lock:
             token = self.tenant_access_token()
-            self._wait_for_request_slot()
             url = f"https://open.feishu.cn{path}"
             if params:
                 url += "?" + urlencode(params)
-            response = _json_request(
-                url,
-                method=method,
-                headers={"Authorization": f"Bearer {token}"},
-                payload=payload,
-                timeout=20,
-            )
-            self._record_request()
-        if response.get("code") != 0:
-            raise RuntimeError(
-                f"feishu_api_error_{response.get('code', 'unknown')}: "
-                f"{str(response.get('msg') or 'unknown')[:240]}"
-            )
-        return response
+            try:
+                return self._send(
+                    url, "api", method=method, headers={"Authorization": f"Bearer {token}"},
+                    payload=payload, timeout=20,
+                )
+            except _NotificationError as exc:
+                if str(exc) == "upstream_http_401":
+                    self._token = ""
+                raise
+
 
 def build_verification_card(message: dict[str, Any], public_base_url: str = "https://api.midi.lizhijian.xyz/sms-relay/") -> dict[str, Any]:
     """Card 2.0: trusted code block and plain-text (not executable Markdown) metadata."""
@@ -547,11 +643,13 @@ def build_verification_card(message: dict[str, Any], public_base_url: str = "htt
         if parsed_time.tzinfo is not None:
             from datetime import timedelta
             received_at = parsed_time.astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S UTC+08:00")
-    except ValueError:
+    except (ValueError, OverflowError):
         pass
     elements.append(plain(f"接收时间：{received_at}"))
     parsed_base = urlsplit(public_base_url)
-    if parsed_base.scheme != "https" or not parsed_base.netloc or parsed_base.query or parsed_base.fragment or parsed_base.username:
+    if (parsed_base.scheme != "https" or not parsed_base.hostname or parsed_base.username is not None
+            or parsed_base.port == 0 or parsed_base.netloc.endswith(":") or not public_base_url.isprintable()
+            or any(c in public_base_url for c in ("?", "#", "\\", " "))):
         raise ValueError("card_copy_url_must_be_https")
     copy_url = public_base_url.rstrip("/") + "/copy?message_id=" + str(int(message["id"]))
     elements.append({"tag": "button", "text": {"tag": "plain_text", "content": "复制验证码"},
@@ -624,9 +722,10 @@ class RelayServer(ThreadingHTTPServer):
         feishu_client: FeishuClient | None = None,
         auth_client: CentralOAuthClient | Any | None = None,
     ):
-        if len(api_key) != 64:
+        if len(api_key) != 64 or not api_key.isascii() or not api_key.isprintable() or " " in api_key:
             raise ValueError("SMS_RELAY_API_KEY must contain exactly 64 characters")
-        if len(read_api_key) != 64:
+        if (len(read_api_key) != 64 or not read_api_key.isascii()
+                or not read_api_key.isprintable() or " " in read_api_key):
             raise ValueError("SMS_RELAY_READ_API_KEY must contain exactly 64 characters")
         if hmac.compare_digest(api_key, read_api_key):
             raise ValueError("SMS_RELAY_READ_API_KEY must differ from SMS_RELAY_API_KEY")
@@ -635,6 +734,8 @@ class RelayServer(ThreadingHTTPServer):
         self.db_path = db_path
         self.feishu_app_id = feishu_app_id
         self.feishu_app_secret = feishu_app_secret
+        if not re.fullmatch(r"/[a-zA-Z0-9_./~-]*", public_cookie_path):
+            raise ValueError("invalid SMS_RELAY_COOKIE_PATH")
         self.public_cookie_path = public_cookie_path
         self.session_idle_seconds = max(int(session_idle_seconds), 60)
         self.session_absolute_seconds = max(
@@ -659,7 +760,8 @@ class RelayServer(ThreadingHTTPServer):
             self.auth_client.post_logout_redirect_uri
         )
         self.auth_success_uri = self._derive_success_uri(self.auth_redirect_uri)
-        self.oauth_lock = threading.Lock()
+        self._session_guard = threading.Lock()
+        self._session_locks: dict[str, tuple[threading.Lock, int]] = {}
         self.invalid_session_hashes: set[str] = set()
         self.notifier = notifier
         self.feishu_client = feishu_client
@@ -709,7 +811,7 @@ class RelayServer(ThreadingHTTPServer):
         try:
             cookie = SimpleCookie(raw_cookie)
             return str(cookie[name].value)
-        except (KeyError, ValueError):
+        except (KeyError, ValueError, CookieError):
             return ""
 
     def session_set_cookie(self, handle: str) -> str:
@@ -737,7 +839,9 @@ class RelayServer(ThreadingHTTPServer):
             "Max-Age=0; HttpOnly; Secure; SameSite=Lax"
         )
 
-    def create_oauth_transaction(self) -> tuple[str, str, str]:
+    def create_oauth_transaction(self, copy_message_id: str = "") -> tuple[str, str, str]:
+        if copy_message_id and not COPY_ID.fullmatch(copy_message_id):
+            raise ValueError("invalid_copy_message_id")
         state = secrets.token_urlsafe(32)
         verifier = secrets.token_urlsafe(64)
         browser_binding = secrets.token_urlsafe(32)
@@ -750,8 +854,8 @@ class RelayServer(ThreadingHTTPServer):
             connection.execute(
                 """
                 INSERT INTO oauth_transactions (
-                    state_hash, browser_hash, code_verifier, expires_at, created_at
-                ) VALUES (?, ?, ?, ?, ?)
+                    state_hash, browser_hash, code_verifier, expires_at, created_at, copy_message_id
+                ) VALUES (?, ?, ?, ?, ?, ?)
                 """,
                 (
                     self._handle_hash(state),
@@ -759,6 +863,7 @@ class RelayServer(ThreadingHTTPServer):
                     verifier,
                     now + OAUTH_STATE_SECONDS,
                     now,
+                    copy_message_id,
                 ),
             )
             connection.execute(
@@ -775,6 +880,10 @@ class RelayServer(ThreadingHTTPServer):
         return state, verifier, browser_binding
 
     def consume_oauth_transaction(self, state: str, browser_binding: str) -> str | None:
+        transaction = self.consume_login(state, browser_binding)
+        return transaction[0] if transaction else None
+
+    def consume_login(self, state: str, browser_binding: str) -> tuple[str, str] | None:
         if not state or not browser_binding:
             return None
         state_hash = self._handle_hash(state)
@@ -785,13 +894,13 @@ class RelayServer(ThreadingHTTPServer):
                 """
                 DELETE FROM oauth_transactions
                 WHERE state_hash = ? AND browser_hash = ? AND expires_at > ?
-                RETURNING code_verifier
+                RETURNING code_verifier, copy_message_id
                 """,
                 (state_hash, browser_hash, now),
             ).fetchone()
             if row is None:
                 return None
-        return str(row["code_verifier"])
+        return str(row["code_verifier"]), str(row["copy_message_id"])
 
     def create_session(
         self,
@@ -831,23 +940,39 @@ class RelayServer(ThreadingHTTPServer):
             )
         return handle
 
+    @contextmanager
+    def _session_lock(self, session_hash: str) -> Iterator[None]:
+        # Count waiters before releasing the map lock. A second lock for the same
+        # session must never be created while a refresh or logout is queued.
+        with self._session_guard:
+            lock, users = self._session_locks.get(session_hash, (threading.Lock(), 0))
+            self._session_locks[session_hash] = (lock, users + 1)
+        try:
+            with lock:
+                yield
+        finally:
+            with self._session_guard:
+                _, users = self._session_locks[session_hash]
+                if users == 1:
+                    del self._session_locks[session_hash]
+                else:
+                    self._session_locks[session_hash] = (lock, users - 1)
+
+    def _delete_session(self, session_hash: str) -> None:
+        self.invalid_session_hashes.add(session_hash)
+        with open_db(self.db_path) as connection:
+            connection.execute("DELETE FROM oauth_sessions WHERE session_hash = ?", (session_hash,))
+        self.invalid_session_hashes.discard(session_hash)
+
     def resolve_session(self, raw_cookie: str) -> dict[str, Any] | None:
         handle = self._cookie_value(raw_cookie, SESSION_COOKIE_NAME)
         if not handle:
             return None
         session_hash = self._handle_hash(handle)
         required_scopes = set(self.auth_scopes)
-        now = int(time.time())
-        with self.oauth_lock:
+        with self._session_lock(session_hash):
             if session_hash in self.invalid_session_hashes:
-                try:
-                    with open_db(self.db_path) as connection:
-                        connection.execute(
-                            "DELETE FROM oauth_sessions WHERE session_hash = ?",
-                            (session_hash,),
-                        )
-                except sqlite3.Error:
-                    pass
+                self._delete_session(session_hash)
                 return None
             with open_db(self.db_path) as connection:
                 row = connection.execute(
@@ -856,14 +981,10 @@ class RelayServer(ThreadingHTTPServer):
                 ).fetchone()
             if row is None:
                 return None
-            if now >= int(row["idle_expires_at"]) or now >= int(
-                row["absolute_expires_at"]
-            ):
-                with open_db(self.db_path) as connection:
-                    connection.execute(
-                        "DELETE FROM oauth_sessions WHERE session_hash = ?",
-                        (session_hash,),
-                    )
+            now = int(time.time())
+            session_expiry = min(row["idle_expires_at"], row["absolute_expires_at"])
+            if now >= session_expiry:
+                self._delete_session(session_hash)
                 return None
 
             access_token = str(row["access_token"])
@@ -871,6 +992,17 @@ class RelayServer(ThreadingHTTPServer):
             access_expires_at = int(row["access_expires_at"])
             validated_at = int(row["validated_at"])
             principal_json = str(row["principal_json"])
+            try:
+                principal = json.loads(principal_json)
+                if (not isinstance(principal, dict) or not principal.get("subject")
+                        or not isinstance(principal.get("name"), str)
+                        or not isinstance(principal.get("scopes"), list)
+                        or not required_scopes.issubset(principal["scopes"])):
+                    raise ValueError
+            except (ValueError, TypeError, RecursionError):
+                self._delete_session(session_hash)
+                return None
+            subject = principal["subject"]
             token_update: dict[str, Any] | None = None
 
             if access_expires_at <= now + REFRESH_SKEW_SECONDS:
@@ -880,15 +1012,12 @@ class RelayServer(ThreadingHTTPServer):
                         required_scopes,
                     )
                 except CentralAuthInvalidGrant:
-                    with open_db(self.db_path) as connection:
-                        connection.execute(
-                            "DELETE FROM oauth_sessions WHERE session_hash = ?",
-                            (session_hash,),
-                        )
+                    self._delete_session(session_hash)
                     return None
                 except CentralAuthRejected as exc:
                     raise CentralAuthUnavailable("refresh_contract_failed") from exc
                 access_token = str(token_update["access_token"])
+                access_expires_at = now + int(token_update["expires_in"])
                 try:
                     with open_db(self.db_path) as connection:
                         cursor = connection.execute(
@@ -901,7 +1030,7 @@ class RelayServer(ThreadingHTTPServer):
                             (
                                 access_token,
                                 str(token_update["refresh_token"]),
-                                now + int(token_update["expires_in"]),
+                                access_expires_at,
                                 session_hash,
                                 refresh_token,
                             ),
@@ -913,49 +1042,44 @@ class RelayServer(ThreadingHTTPServer):
                     self.invalid_session_hashes.add(session_hash)
                     raise CentralAuthUnavailable("session_refresh_conflict")
 
-            if token_update is not None or now - validated_at >= self.introspection_cache_seconds:
+            if token_update is not None or not 0 <= now - validated_at < self.introspection_cache_seconds:
                 try:
                     principal = validate_introspection(
                         self.auth_client.introspect(access_token),
                         client_id=self.auth_client_id,
                         required_scopes=required_scopes,
                     )
+                    if principal["subject"] != subject:
+                        raise CentralAuthRejected("session_subject_changed")
                 except CentralAuthRejected:
-                    with open_db(self.db_path) as connection:
-                        connection.execute(
-                            "DELETE FROM oauth_sessions WHERE session_hash = ?",
-                            (session_hash,),
-                        )
+                    self._delete_session(session_hash)
                     return None
                 principal_json = json.dumps(
                     principal, ensure_ascii=False, separators=(",", ":")
                 )
                 validated_at = now
-            else:
-                try:
-                    principal = json.loads(principal_json)
-                except json.JSONDecodeError:
-                    with open_db(self.db_path) as connection:
-                        connection.execute(
-                            "DELETE FROM oauth_sessions WHERE session_hash = ?",
-                            (session_hash,),
-                        )
-                    return None
-
+            now = int(time.time())
+            if now >= session_expiry:
+                self._delete_session(session_hash)
+                return None
+            if now >= access_expires_at:
+                raise CentralAuthUnavailable("access_expired_during_validation")
             idle_expires_at = min(
                 now + self.session_idle_seconds,
                 int(row["absolute_expires_at"]),
             )
             with open_db(self.db_path) as connection:
-                connection.execute(
+                cursor = connection.execute(
                     """
                     UPDATE oauth_sessions
                     SET principal_json = ?, validated_at = ?, last_seen_at = ?,
                         idle_expires_at = ?
-                    WHERE session_hash = ?
+                    WHERE session_hash = ? AND access_token = ?
                     """,
-                    (principal_json, validated_at, now, idle_expires_at, session_hash),
+                    (principal_json, validated_at, now, idle_expires_at, session_hash, access_token),
                 )
+                if cursor.rowcount != 1:
+                    return None
         return principal
 
     def logout_session(self, raw_cookie: str) -> None:
@@ -963,7 +1087,7 @@ class RelayServer(ThreadingHTTPServer):
         if not handle:
             return
         session_hash = self._handle_hash(handle)
-        with self.oauth_lock:
+        with self._session_lock(session_hash):
             with open_db(self.db_path) as connection:
                 row = connection.execute(
                     "SELECT refresh_token FROM oauth_sessions WHERE session_hash = ?",
@@ -975,11 +1099,7 @@ class RelayServer(ThreadingHTTPServer):
                 self.auth_client.revoke(str(row["refresh_token"]))
             except CentralAuthInvalidGrant:
                 pass
-            with open_db(self.db_path) as connection:
-                connection.execute(
-                    "DELETE FROM oauth_sessions WHERE session_hash = ?",
-                    (session_hash,),
-                )
+            self._delete_session(session_hash)
 
     def _load_message(self, row_id: int) -> dict[str, Any] | None:
         with open_db(self.db_path) as connection:
@@ -1000,21 +1120,22 @@ class RelayServer(ThreadingHTTPServer):
         message = parse_message(payload)
         enriched = enrich_message(message)
         message_key = fingerprint(message)
+        coordinates = _dedup_coordinates(message)
         has_code = bool(enriched["verification_code"])
         initial_status = "pending" if has_code and self.notifier else "disabled" if has_code else "skipped"
         with open_db(self.db_path) as connection:
             connection.execute("BEGIN IMMEDIATE")
-            stored = _find_existing_message(connection, message)
+            stored = _find_existing_message(connection, message, coordinates)
             if stored is None:
                 fields = ["message_type", "sender", "content", "source_received_at",
                           "sim_info", "device_name", "app_version", "recipient",
                           "subject", "source_message_id"]
                 cursor = connection.execute(
                     "INSERT INTO messages (received_at, " + ", ".join(fields) +
-                    ", message_key, source_ip, lark_push_status) VALUES (" +
-                    ", ".join("?" for _ in range(len(fields) + 4)) + ")",
+                    ", message_key, source_ip, lark_push_status, dedup_identity, source_time_us) VALUES (" +
+                    ", ".join("?" for _ in range(len(fields) + 6)) + ")",
                     [utc_now(), *(message[field] for field in fields),
-                     message_key, source_ip, initial_status],
+                     message_key, source_ip, initial_status, *coordinates],
                 )
                 row_id, push_status, duplicate = int(cursor.lastrowid), initial_status, False
             else:
@@ -1039,6 +1160,10 @@ class RelayServer(ThreadingHTTPServer):
                 return "missing"
             if message["lark_push_status"] in {"sent", "skipped", "disabled"}:
                 return str(message["lark_push_status"])
+            attempts = message["lark_push_attempts"]
+            if attempts >= MAX_NOTIFICATION_ATTEMPTS:
+                return "failed"
+            next_attempt = 0
             if not message["verification_code"]:
                 status, pushed_at, error = "skipped", "", ""
             else:
@@ -1047,16 +1172,17 @@ class RelayServer(ThreadingHTTPServer):
                     status, pushed_at, error = "sent", utc_now(), ""
                 except Exception as exc:  # notification failures must not reject SMS ingestion
                     status, pushed_at = "failed", ""
-                    error = str(exc)[:512]
+                    error = str(exc) if isinstance(exc, _NotificationError) else "notification_failed"
+                    next_attempt = int(time.time()) + min(3600, 60 * 2**attempts)
             with open_db(self.db_path) as connection:
                 connection.execute(
                     """
                     UPDATE messages
                     SET lark_push_status = ?, lark_push_attempts = lark_push_attempts + 1,
-                        lark_pushed_at = ?, lark_push_error = ?
+                        lark_pushed_at = ?, lark_push_error = ?, lark_next_attempt_at = ?
                     WHERE id = ?
                     """,
-                    (status, pushed_at, error, row_id),
+                    (status, pushed_at, error, next_attempt, row_id),
                 )
             if status == "failed":
                 print(
@@ -1069,30 +1195,48 @@ class RelayServer(ThreadingHTTPServer):
                 )
             return status
 
+    def _notification_batch(self) -> list[int]:
+        # Reserve two slots for due retries under continuous new traffic. Either
+        # queue may use the other queue's unused capacity.
+        with open_db(self.db_path) as connection:
+            now = int(time.time())
+
+            def due(status: str) -> list[int]:
+                return [row[0] for row in connection.execute(
+                    "SELECT id FROM messages WHERE lark_push_status IN ('pending', 'failed') "
+                    "AND lark_push_status = ? AND lark_push_attempts < ? "
+                    "AND lark_next_attempt_at <= ? ORDER BY lark_next_attempt_at, id LIMIT 10",
+                    (status, MAX_NOTIFICATION_ATTEMPTS, now),
+                )]
+
+            pending = due("pending")
+            retry = due("failed")
+        slots = max(8, 10 - len(retry))
+        return (pending[:slots] + retry)[:10]
+
     def _notification_loop(self) -> None:
+        delay = 0
         while not self.notification_stop.is_set():
-            self.notification_event.wait(60)
+            self.notification_event.wait(delay)
             self.notification_event.clear()
             if self.notification_stop.is_set():
                 break
-            with open_db(self.db_path) as connection:
-                ids = [
-                    row[0]
-                    for row in connection.execute(
-                        """
-                        SELECT id FROM messages
-                        WHERE lark_push_status IN ('pending', 'failed')
-                          AND lark_push_attempts < 10
-                        ORDER BY id LIMIT 10
-                        """
-                    ).fetchall()
-                ]
-            for index, row_id in enumerate(ids):
+            try:
+                ids = self._notification_batch()
+            except sqlite3.Error:
+                print('{"event":"notification_queue_unavailable"}', file=sys.stderr)
+                self.notification_stop.wait(5)
+                continue
+            delay = 0 if ids else 60
+            for row_id in ids:
                 if self.notification_stop.is_set():
                     break
-                self.deliver_notification(int(row_id))
-                if index + 1 < len(ids):
-                    self.notification_stop.wait(5)
+                try:
+                    # FeishuClient serializes and spaces requests, including batch boundaries.
+                    self.deliver_notification(row_id)
+                except sqlite3.Error:
+                    print('{"event":"notification_store_unavailable"}', file=sys.stderr)
+                    delay = 5
 
     def server_close(self) -> None:
         if self.mail_receiver is not None:
@@ -1107,8 +1251,9 @@ class RelayServer(ThreadingHTTPServer):
         from mail_receiver import MailReceiver
         if self.mail_receiver is None:
             if accounts:
-                self.mail_receiver = MailReceiver(self.db_path, accounts, self.ingest_message)
-                self.mail_receiver.start()
+                receiver = MailReceiver(self.db_path, accounts, self.ingest_message)
+                receiver.start()
+                self.mail_receiver = receiver
         else:
             self.mail_receiver.replace_accounts(accounts)
 
@@ -1116,16 +1261,45 @@ class RelayServer(ThreadingHTTPServer):
 class RelayHandler(BaseHTTPRequestHandler):
     server: RelayServer
     protocol_version = "HTTP/1.1"
+    timeout = 30
+
+    def handle_one_request(self) -> None:
+        try:
+            super().handle_one_request()
+        except sqlite3.Error:
+            # Route handlers finish storage operations before sending the response.
+            self.close_connection = True
+            self.send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": "storage_unavailable"})
+
+    def parse_request(self) -> bool:
+        if not super().parse_request():
+            return False
+        try:
+            urlsplit(self.path)
+        except ValueError:
+            self.close_connection = True
+            self.send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_path"})
+            return False
+        # No streaming bodies. Prevent rejected writes from being read as another request.
+        lengths = self.headers.get_all("Content-Length", [])
+        if (self.headers.get_all("Transfer-Encoding") or len(lengths) > 1
+                or (lengths and not re.fullmatch(r"[0-9]+", lengths[0]))):
+            self.close_connection = True
+            self.send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_body_size"})
+            return False
+        if lengths and lengths[0] != "0":
+            self.close_connection = True
+        return True
 
     def log_message(self, fmt: str, *args: Any) -> None:
-        path = urlsplit(self.path).path
+        path = getattr(self, "path", "").partition("?")[0].partition("#")[0]
         status = str(args[1]) if len(args) > 1 else ""
         print(
             json.dumps(
                 {
                     "time": utc_now(),
                     "client": self.client_address[0],
-                    "method": self.command,
+                    "method": getattr(self, "command", None),
                     "path": path,
                     "status": status,
                 },
@@ -1154,6 +1328,8 @@ class RelayHandler(BaseHTTPRequestHandler):
     ) -> None:
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         self.send_response(status)
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
@@ -1208,11 +1384,13 @@ class RelayHandler(BaseHTTPRequestHandler):
         return True
 
     def api_key_is_valid(self, expected: str) -> bool:
+        if len(self.headers.get_all("X-API-Key", [])) > 1 or len(self.headers.get_all("Authorization", [])) > 1:
+            return False
         supplied = self.headers.get("X-API-Key", "")
         authorization = self.headers.get("Authorization", "")
         if not supplied and authorization.lower().startswith("bearer "):
             supplied = authorization[7:].strip()
-        return bool(supplied) and hmac.compare_digest(supplied, expected)
+        return bool(supplied) and supplied.isascii() and hmac.compare_digest(supplied, expected)
 
     def session_user(self) -> dict[str, Any] | None:
         return self.server.resolve_session(self.headers.get("Cookie", ""))
@@ -1238,6 +1416,11 @@ class RelayHandler(BaseHTTPRequestHandler):
         self.send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "unauthorized"})
         return False
 
+    def same_origin(self) -> bool:
+        scheme = self.headers.get("X-Forwarded-Proto", "http")
+        host = self.headers.get("Host", "")
+        return bool(host) and scheme in {"http", "https"} and self.headers.get_all("Origin") == [f"{scheme}://{host}"]
+
     def require_mailbox_auth(self, *, mutation: bool = False) -> bool:
         try:
             user = self.session_user()
@@ -1248,15 +1431,12 @@ class RelayHandler(BaseHTTPRequestHandler):
         if user is None:
             self.send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "unauthorized"})
             return False
-        if mutation:
-            origin = urlsplit(self.headers.get("Origin", ""))
-            scheme = self.headers.get("X-Forwarded-Proto", "http")
-            if origin.scheme != scheme or origin.netloc != self.headers.get("Host", ""):
-                self.send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "invalid_origin"})
-                return False
+        if mutation and not self.same_origin():
+            self.send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "invalid_origin"})
+            return False
         return True
 
-    def mailbox_body(self) -> object | None:
+    def json_body(self) -> dict[str, Any] | None:
         if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
             self.send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
                            {"ok": False, "error": "content_type_must_be_application_json"})
@@ -1264,22 +1444,24 @@ class RelayHandler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= MAX_BODY_BYTES:
+                self.send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"ok": False, "error": "invalid_body_size"})
+                return None
+            raw = self.rfile.read(length)
+            if len(raw) != length:
                 raise ValueError
-            return json.loads(self.rfile.read(length).decode("utf-8"))
-        except (ValueError, UnicodeError, json.JSONDecodeError):
+            return _json_object(raw)
+        except (ValueError, RecursionError):
             self.send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_body"})
             return None
 
     def mailbox_save(self, original_id: str | None = None) -> None:
         if not self.require_mailbox_auth(mutation=True):
             return
-        body = self.mailbox_body()
+        body = self.json_body()
         if body is None:
             return
         try:
-            with self.server.mailbox_config.lock:
-                accounts = self.server.mailbox_config.save(body, original_id=original_id)
-                self.server.set_mail_accounts(accounts)
+            self.server.mailbox_config.save(body, original_id=original_id, apply=self.server.set_mail_accounts)
         except KeyError:
             self.send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})
             return
@@ -1292,16 +1474,31 @@ class RelayHandler(BaseHTTPRequestHandler):
             return
         self.send_json(HTTPStatus.OK, {"ok": True, "mailboxes": self.server.mailbox_config.list_public()})
 
-    def handle_oauth_login(self) -> None:
-        state, verifier, browser_binding = self.server.create_oauth_transaction()
+    def login_failure(self, status: int, error: str, headers: dict[str, str] | None = None) -> None:
+        # A browser navigation can recover on the login page. Keep protocol
+        # clients' HTTP errors intact and never copy callback parameters into a URL.
+        if "text/html" in self.headers.get("Accept", "").lower():
+            reason = {
+                "invalid_oauth_state": "expired",
+                "authorization_service_unavailable": "unavailable",
+                "session_store_unavailable": "unavailable",
+                "central_authorization_rejected": "access_denied",
+            }.get(error, "failed")
+            self.redirect(self.server.auth_success_uri + "?login_error=" + reason, headers)
+        else:
+            self.send_json(status, {"ok": False, "error": error}, headers)
+
+    def handle_oauth_login(self, query: dict[str, list[str]]) -> None:
+        ids = query.get("copy_message_id")
+        if ids is not None and (len(ids) != 1 or not COPY_ID.fullmatch(ids[0])):
+            self.login_failure(HTTPStatus.BAD_REQUEST, "invalid_copy_message_id")
+            return
+        state, verifier, browser_binding = self.server.create_oauth_transaction(ids[0] if ids else "")
         challenge = _base64url_encode(hashlib.sha256(verifier.encode("ascii")).digest())
         try:
             location = self.server.auth_client.authorization_url(state, challenge)
         except CentralAuthError:
-            self.send_json(
-                HTTPStatus.SERVICE_UNAVAILABLE,
-                {"ok": False, "error": "authorization_service_unavailable"},
-            )
+            self.login_failure(HTTPStatus.SERVICE_UNAVAILABLE, "authorization_service_unavailable")
             return
         self.redirect(
             location,
@@ -1310,35 +1507,25 @@ class RelayHandler(BaseHTTPRequestHandler):
 
     def handle_oauth_callback(self, query: dict[str, list[str]]) -> None:
         if any(len(values) != 1 for values in query.values()):
-            self.send_json(
-                HTTPStatus.BAD_REQUEST,
-                {"ok": False, "error": "duplicate_oauth_parameter"},
-            )
+            self.login_failure(HTTPStatus.BAD_REQUEST, "duplicate_oauth_parameter")
             return
         state = query.get("state", [""])[0]
         browser_binding = self.server._cookie_value(
             self.headers.get("Cookie", ""), OAUTH_TRANSACTION_COOKIE_NAME
         )
-        verifier = self.server.consume_oauth_transaction(state, browser_binding)
-        if verifier is None:
-            self.send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_oauth_state"})
+        transaction = self.server.consume_login(state, browser_binding)
+        if transaction is None:
+            self.login_failure(HTTPStatus.BAD_REQUEST, "invalid_oauth_state")
             return
+        verifier, copy_id = transaction
         clear_transaction = {"Set-Cookie": self.server.transaction_clear_cookie()}
         if query.get("iss", [""])[0] != self.server.auth_issuer:
-            self.send_json(
-                HTTPStatus.BAD_REQUEST,
-                {"ok": False, "error": "invalid_oauth_issuer"},
-                clear_transaction,
-            )
+            self.login_failure(HTTPStatus.BAD_REQUEST, "invalid_oauth_issuer", clear_transaction)
             return
         oauth_error = query.get("error", [""])[0]
         if oauth_error:
             if oauth_error != "access_denied":
-                self.send_json(
-                    HTTPStatus.BAD_REQUEST,
-                    {"ok": False, "error": "oauth_request_rejected"},
-                    clear_transaction,
-                )
+                self.login_failure(HTTPStatus.BAD_REQUEST, "oauth_request_rejected", clear_transaction)
                 return
             self.redirect(
                 self.server.auth_success_uri + "?login_error=access_denied",
@@ -1347,11 +1534,7 @@ class RelayHandler(BaseHTTPRequestHandler):
             return
         code = query.get("code", [""])[0]
         if not code:
-            self.send_json(
-                HTTPStatus.BAD_REQUEST,
-                {"ok": False, "error": "missing_oauth_code"},
-                clear_transaction,
-            )
+            self.login_failure(HTTPStatus.BAD_REQUEST, "missing_oauth_code", clear_transaction)
             return
         token: dict[str, Any] | None = None
         try:
@@ -1374,32 +1557,24 @@ class RelayHandler(BaseHTTPRequestHandler):
                 file=sys.stderr,
                 flush=True,
             )
-            self.send_json(
-                HTTPStatus.SERVICE_UNAVAILABLE,
-                {"ok": False, "error": "authorization_service_unavailable"},
-                clear_transaction,
-            )
+            self.login_failure(HTTPStatus.SERVICE_UNAVAILABLE, "authorization_service_unavailable",
+                               clear_transaction)
             return
         except CentralAuthRejected:
             self._revoke_failed_login_token(token)
-            self.send_json(
-                HTTPStatus.FORBIDDEN,
-                {"ok": False, "error": "central_authorization_rejected"},
-                clear_transaction,
-            )
+            self.login_failure(HTTPStatus.FORBIDDEN, "central_authorization_rejected", clear_transaction)
             return
         try:
             handle = self.server.create_session(token, principal)
         except sqlite3.Error:
             self._revoke_failed_login_token(token)
-            self.send_json(
-                HTTPStatus.SERVICE_UNAVAILABLE,
-                {"ok": False, "error": "session_store_unavailable"},
-                clear_transaction,
-            )
+            self.login_failure(HTTPStatus.SERVICE_UNAVAILABLE, "session_store_unavailable", clear_transaction)
             return
+        success_uri = self.server.auth_success_uri
+        if COPY_ID.fullmatch(copy_id):
+            success_uri += "copy?message_id=" + copy_id
         self.redirect(
-            self.server.auth_success_uri,
+            success_uri,
             {
                 "Set-Cookie": [
                     self.server.transaction_clear_cookie(),
@@ -1431,7 +1606,7 @@ class RelayHandler(BaseHTTPRequestHandler):
             )
             return
         if parsed.path == "/auth/login":
-            self.handle_oauth_login()
+            self.handle_oauth_login(parse_qs(parsed.query, keep_blank_values=True))
             return
         if parsed.path == "/auth/callback":
             self.handle_oauth_callback(parse_qs(parsed.query, keep_blank_values=True))
@@ -1487,7 +1662,10 @@ class RelayHandler(BaseHTTPRequestHandler):
                 self.send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})
                 return
             fields = ("id", "message_type", "verification_code", "recipient", "sim_phone", "sim_slot", "sender", "subject")
-            self.send_json(HTTPStatus.OK, {"ok": True, "message": {field: message.get(field, "") for field in fields}})
+            detail = {field: message.get(field, "") for field in fields}
+            if detail["id"] > 2**53 - 1:
+                detail["id"] = str(detail["id"])
+            self.send_json(HTTPStatus.OK, {"ok": True, "message": detail})
             return
         if parsed.path == "/v1/mailboxes":
             if not self.require_read_auth():
@@ -1498,9 +1676,10 @@ class RelayHandler(BaseHTTPRequestHandler):
         if parsed.path == "/v1/mailboxes/config":
             if not self.require_mailbox_auth():
                 return
-            statuses = {item["id"]: item for item in
-                        (self.server.mail_receiver.status() if self.server.mail_receiver else [])}
-            accounts = self.server.mailbox_config.list_public()
+            with self.server.mailbox_config.lock:
+                statuses = {item["id"]: item for item in
+                            (self.server.mail_receiver.status() if self.server.mail_receiver else [])}
+                accounts = self.server.mailbox_config.list_public()
             for account in accounts:
                 status = statuses.get(account["id"], {})
                 for field in ("last_success_at", "last_error", "skipped_count", "next_retry_at"):
@@ -1516,17 +1695,23 @@ class RelayHandler(BaseHTTPRequestHandler):
 
         query = parse_qs(parsed.query, keep_blank_values=True)
         try:
+            if any(len(query[field]) != 1 for field in ("limit", "before_id", "after_id", "recipient", "message_type")
+                   if field in query):
+                raise ValueError
             limit = min(max(int(query.get("limit", ["50"])[0]), 1), 200)
             before_id = int(query.get("before_id", ["0"])[0])
             after_id = int(query.get("after_id", ["0"])[0])
+            if not (0 <= before_id <= MAX_SQLITE_ID and 0 <= after_id <= MAX_SQLITE_ID):
+                raise ValueError
+            if "after_id" in query and "before_id" in query:
+                raise ValueError
+            if query.get("recipient", [""])[0]:
+                from mail_receiver import normalize_address
+                query["recipient"][0] = normalize_address(query["recipient"][0])
         except ValueError:
             self.send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_query"})
             return
         incremental = "after_id" in query
-        if (incremental and "before_id" in query) or after_id < 0:
-            self.send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_query"})
-            return
-
         sql = """
             SELECT id, received_at, message_type, sender, content,
                    source_received_at, sim_info, device_name, app_version, message_key,
@@ -1593,9 +1778,11 @@ class RelayHandler(BaseHTTPRequestHandler):
             from mail_receiver import MailboxLoginError, test_receive, test_send
             try:
                 (test_send if test_match[2] == "send" else test_receive)(account)
-            except MailboxLoginError:
-                self.send_json(HTTPStatus.BAD_GATEWAY,
-                               {"ok": False, "error": "mailbox_auth_failed"})
+            except MailboxLoginError as exc:
+                if test_match[2] == "send" and exc.args == ("smtp_password_required",):
+                    self.send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "smtp_password_required"})
+                else:
+                    self.send_json(HTTPStatus.BAD_GATEWAY, {"ok": False, "error": "mailbox_auth_failed"})
                 return
             except Exception:
                 self.send_json(HTTPStatus.BAD_GATEWAY,
@@ -1604,6 +1791,10 @@ class RelayHandler(BaseHTTPRequestHandler):
             self.send_json(HTTPStatus.OK, {"ok": True})
             return
         if parsed.path == "/auth/logout":
+            if (("Origin" in self.headers and not self.same_origin())
+                    or self.headers.get("Sec-Fetch-Site") in {"cross-site", "same-site"}):
+                self.send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "invalid_origin"})
+                return
             try:
                 self.server.logout_session(self.headers.get("Cookie", ""))
             except CentralAuthError:
@@ -1624,34 +1815,18 @@ class RelayHandler(BaseHTTPRequestHandler):
         if not self.require_ingest_auth():
             return
 
-        content_type = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
-        if content_type != "application/json":
-            self.send_json(
-                HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
-                {"ok": False, "error": "content_type_must_be_application_json"},
-            )
-            return
-        try:
-            content_length = int(self.headers.get("Content-Length", "0"))
-        except ValueError:
-            content_length = -1
-        if content_length <= 0 or content_length > MAX_BODY_BYTES:
-            self.send_json(
-                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
-                {"ok": False, "error": "invalid_body_size"},
-            )
-            return
-
-        try:
-            payload = json.loads(self.rfile.read(content_length).decode("utf-8"))
-            message = parse_message(payload)
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-            self.send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+        payload = self.json_body()
+        if payload is None:
             return
 
         source_ip = self.headers.get("X-Forwarded-For", self.client_address[0]).split(
             ",", 1)[0].strip()[:64]
-        self.send_json(HTTPStatus.OK, self.server.ingest_message(message, source_ip))
+        try:
+            result = self.server.ingest_message(payload, source_ip)
+        except ValueError as exc:
+            self.send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            return
+        self.send_json(HTTPStatus.OK, result)
 
     def do_PUT(self) -> None:  # noqa: N802
         match = re.fullmatch(r"/v1/mailboxes/config/([A-Za-z0-9_-]{1,64})", urlsplit(self.path).path)
@@ -1668,9 +1843,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         if not self.require_mailbox_auth(mutation=True):
             return
         try:
-            with self.server.mailbox_config.lock:
-                accounts = self.server.mailbox_config.delete(match[1])
-                self.server.set_mail_accounts(accounts)
+            self.server.mailbox_config.delete(match[1], apply=self.server.set_mail_accounts)
         except KeyError:
             self.send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})
             return

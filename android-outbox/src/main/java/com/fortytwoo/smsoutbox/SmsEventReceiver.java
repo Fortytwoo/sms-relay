@@ -3,7 +3,6 @@ package com.fortytwoo.smsoutbox;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
-import android.os.Build;
 import android.os.UserManager;
 import android.provider.Telephony;
 import android.telephony.SmsMessage;
@@ -12,60 +11,83 @@ import android.util.Log;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
-import java.util.ArrayList;
-import java.util.List;
+import java.util.Collections;
+import java.util.Objects;
 
 public final class SmsEventReceiver extends BroadcastReceiver {
     private static final String TAG = "SmsReliableOutbox";
 
     @Override
     public void onReceive(Context context, Intent intent) {
+        String action = intent == null ? null : intent.getAction();
+        boolean sms = Telephony.Sms.Intents.SMS_RECEIVED_ACTION.equals(action);
+        if (!sms && !Intent.ACTION_BOOT_COMPLETED.equals(action)
+                && !Intent.ACTION_USER_UNLOCKED.equals(action)
+                && !Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) {
+            return;
+        }
         UserManager userManager = (UserManager) context.getSystemService(Context.USER_SERVICE);
         if (userManager != null && !userManager.isUserUnlocked()) {
             return;
         }
-        if (Telephony.Sms.Intents.SMS_RECEIVED_ACTION.equals(intent.getAction())) {
-            enqueueBroadcast(context, intent);
+        if (sms) {
+            enqueueBroadcast(context, intent, System.currentTimeMillis());
         }
-        start(context);
+        try {
+            start(context);
+        } catch (IllegalStateException | SecurityException error) {
+            // A restricted background start must not crash an already running service.
+            // The next allowed start will drain the persisted queue.
+            Log.w(TAG, "service start deferred: " + error.getClass().getSimpleName());
+        }
     }
 
-    private static void enqueueBroadcast(Context context, Intent intent) {
-        try {
+    private static void enqueueBroadcast(Context context, Intent intent, long receivedAt) {
+        try (OutboxDatabase database = new OutboxDatabase(context)) {
+            OutboxDatabase.State state = database.state();
+            if (!SecureConfig.isConfigured(context, state)) {
+                return;
+            }
             SmsMessage[] parts = Telephony.Sms.Intents.getMessagesFromIntent(intent);
-            if (parts == null || parts.length == 0) {
+            if (parts == null || parts.length == 0 || parts[0] == null) {
                 Log.w(TAG, "SMS broadcast contained no message parts");
                 return;
             }
             String sender = parts[0].getOriginatingAddress();
-            long receivedAt = parts[0].getTimestampMillis();
+            // The SMS centre timestamp can predate device receipt by hours. Use it only
+            // for repeated broadcast identity; use device receipt time like the inbox.
+            long sentAt = 0L;
             StringBuilder content = new StringBuilder();
             for (SmsMessage part : parts) {
-                if (part != null) {
-                    String body = part.getMessageBody();
-                    if (body != null) {
-                        content.append(body);
-                    }
-                    if (part.getTimestampMillis() > 0) {
-                        receivedAt = Math.min(receivedAt, part.getTimestampMillis());
-                    }
+                if (part == null || !Objects.equals(sender, part.getOriginatingAddress())
+                        || part.getMessageBody() == null) {
+                    Log.w(TAG, "incomplete SMS broadcast; waiting for inbox scan");
+                    return;
                 }
+                content.append(part.getMessageBody());
+                long timestamp = part.getTimestampMillis();
+                if (timestamp > 0 && (sentAt == 0 || timestamp < sentAt)) {
+                    sentAt = timestamp;
+                }
+            }
+            String body = content.toString();
+            if (body.trim().isEmpty()) {
+                return;
             }
             int subscriptionId = intent.getIntExtra(
                     SubscriptionManager.EXTRA_SUBSCRIPTION_INDEX,
                     intent.getIntExtra("subscription", intent.getIntExtra("sub_id", -1)));
-            long durableId = stableBroadcastId(sender, content.toString(), receivedAt, subscriptionId);
-            List<MessageRecord> records = new ArrayList<>();
-            records.add(new MessageRecord(
+            long durableId = stableBroadcastId(
+                    sender, body, sentAt > 0 ? sentAt : receivedAt, subscriptionId);
+            MessageRecord message = new MessageRecord(
                     durableId,
                     receivedAt,
                     sender,
-                    content.toString(),
+                    body,
                     subscriptionId,
-                    SmsScanner.simInfo(context, subscriptionId)));
-            int inserted = new OutboxDatabase(context).enqueueWithoutAdvancingCursor(records);
-            Log.i(TAG, "SMS broadcast persisted count=" + inserted + " durable_id=" + durableId);
-        } catch (Throwable error) {
+                    SmsScanner.simInfo(context, subscriptionId));
+            database.enqueueWithoutAdvancingCursor(Collections.singletonList(message), state);
+        } catch (Exception error) {
             Log.e(TAG, "unable to persist SMS broadcast: " + error.getClass().getSimpleName());
         }
     }
@@ -89,10 +111,6 @@ public final class SmsEventReceiver extends BroadcastReceiver {
     static void start(Context context) {
         Intent service = new Intent(context, ReliableDeliveryService.class);
         service.setAction(ReliableDeliveryService.ACTION_PROCESS);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            context.startForegroundService(service);
-        } else {
-            context.startService(service);
-        }
+        context.startForegroundService(service);
     }
 }

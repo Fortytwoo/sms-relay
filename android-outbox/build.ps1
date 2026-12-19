@@ -1,40 +1,79 @@
 [CmdletBinding()]
-param()
+param(
+    [switch] $Unsigned,
+    [switch] $TestSigning,
+    [string] $AndroidSdk = $env:ANDROID_HOME,
+    [string] $BuildToolsVersion = '36.0.0'
+)
 
 $ErrorActionPreference = 'Stop'
+if ($Unsigned -and $TestSigning) {
+    throw 'Choose either -Unsigned or -TestSigning.'
+}
+if (-not $AndroidSdk) { $AndroidSdk = $env:ANDROID_SDK_ROOT }
+if (-not $AndroidSdk) { throw 'Set ANDROID_HOME or supply -AndroidSdk.' }
+
 $projectRoot = $PSScriptRoot
-$repoRoot = Split-Path -Parent $projectRoot
-$androidSdk = 'C:\Users\fortytwo\Android\Sdk'
-$androidJar = Join-Path $androidSdk 'platforms\android-34\android.jar'
-$buildTools = Join-Path $androidSdk 'build-tools\34.0.0'
-$r8Jar = Join-Path $projectRoot 'tools\r8-9.3.17.jar'
-$buildRoot = Join-Path $projectRoot 'build'
-$keystore = Join-Path $projectRoot 'signing\sms-reliable-outbox.jks'
-$storePassword = 'sms-reliable-outbox-local-key'
-$keyAlias = 'sms-reliable-outbox'
-
-if (-not (Test-Path -LiteralPath $androidJar)) {
-    throw "Missing Android platform jar: $androidJar"
-}
-if (-not (Test-Path -LiteralPath $r8Jar)) {
-    throw "Missing R8/D8 tool: $r8Jar"
+$androidJar = Join-Path $AndroidSdk 'platforms\android-34\android.jar'
+$buildTools = Join-Path $AndroidSdk "build-tools\$BuildToolsVersion"
+$d8Jar = Join-Path $buildTools 'lib\d8.jar'
+$signerJar = Join-Path $buildTools 'lib\apksigner.jar'
+$aapt = Join-Path $buildTools 'aapt2.exe'
+$zipalign = Join-Path $buildTools 'zipalign.exe'
+$required = @($androidJar, $d8Jar, $aapt, $zipalign)
+if (-not $Unsigned) { $required += $signerJar }
+foreach ($tool in $required) {
+    if (-not (Test-Path -LiteralPath $tool -PathType Leaf)) { throw "Missing SDK file: $tool" }
 }
 
-if (Test-Path -LiteralPath $buildRoot) {
-    $resolvedBuild = (Resolve-Path -LiteralPath $buildRoot).Path
-    $expectedBuild = Join-Path $projectRoot 'build'
-    if ($resolvedBuild -ne $expectedBuild) {
-        throw "Refusing to clean unexpected path: $resolvedBuild"
+$manifestPath = Join-Path $projectRoot 'AndroidManifest.xml'
+[xml]$xml = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8
+$androidNamespace = 'http://schemas.android.com/apk/res/android'
+$version = $xml.manifest.GetAttribute('versionName', $androidNamespace)
+$versionCode = $xml.manifest.GetAttribute('versionCode', $androidNamespace)
+$minSdk = $xml.manifest.'uses-sdk'.GetAttribute('minSdkVersion', $androidNamespace)
+$moduleProperties = Join-Path $projectRoot 'magisk\module.prop'
+$metadata = Get-Content -LiteralPath $moduleProperties -Encoding UTF8
+if ($metadata -cnotcontains "version=$version" -or $metadata -cnotcontains "versionCode=$versionCode") {
+    throw 'The Magisk and Android manifest versions must match.'
+}
+
+$runId = [guid]::NewGuid().ToString('N')
+$variant = if ($Unsigned) { 'unsigned' } elseif ($TestSigning) { 'test' } else { 'release' }
+if ($variant -eq 'release') {
+    # Never create a substitute key when the upgrade identity is missing.
+    $expectedCert = $env:SMS_OUTBOX_CERT_SHA256 -replace '[:\s]', ''
+    if ($expectedCert -notmatch '^[0-9A-Fa-f]{64}$') {
+        throw 'Set SMS_OUTBOX_CERT_SHA256 to the approved signing certificate SHA-256 digest.'
     }
-    Remove-Item -LiteralPath $resolvedBuild -Recurse -Force
+    if (-not $env:SMS_OUTBOX_STORE_PASSWORD -or -not $env:SMS_OUTBOX_KEY_PASSWORD) {
+        throw 'Set SMS_OUTBOX_STORE_PASSWORD and SMS_OUTBOX_KEY_PASSWORD in the signing environment.'
+    }
+    $keystore = $env:SMS_OUTBOX_KEYSTORE
+    if (-not $keystore) { $keystore = Join-Path $projectRoot 'signing\sms-reliable-outbox.jks' }
+    if (-not (Test-Path -LiteralPath $keystore -PathType Leaf)) {
+        throw 'Missing release keystore. Restore the original or set SMS_OUTBOX_KEYSTORE.'
+    }
+    $keyAlias = $env:SMS_OUTBOX_KEY_ALIAS
+    if (-not $keyAlias) { $keyAlias = 'sms-reliable-outbox' }
+    $storePassName = 'SMS_OUTBOX_STORE_PASSWORD'
+    $keyPassName = 'SMS_OUTBOX_KEY_PASSWORD'
 }
 
+# A clean work directory per run leaves previous builds and other tasks untouched.
+$buildBase = Join-Path $projectRoot 'build'
+if ((Test-Path -LiteralPath $buildBase) -and
+        ((Get-Item -LiteralPath $buildBase -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw 'Refusing to build through a link or junction.'
+}
+$buildRoot = Join-Path $buildBase "$variant-$runId"
+New-Item -ItemType Directory -Path $buildRoot | Out-Null
 $classes = Join-Path $buildRoot 'classes'
 $testClasses = Join-Path $buildRoot 'test-classes'
 $dex = Join-Path $buildRoot 'dex'
 $dist = Join-Path $buildRoot 'dist'
 foreach ($path in @($classes, $testClasses, $dex, $dist)) {
-    New-Item -ItemType Directory -Path $path -Force | Out-Null
+    New-Item -ItemType Directory -Path $path | Out-Null
 }
 
 Write-Output '=== run policy tests ==='
@@ -51,81 +90,92 @@ $sources = @(Get-ChildItem -LiteralPath (Join-Path $projectRoot 'src\main\java')
 if ($LASTEXITCODE -ne 0) { throw 'Android compilation failed' }
 
 $programJar = Join-Path $buildRoot 'program.jar'
-Push-Location $classes
-try {
-    & jar cf $programJar .
-    if ($LASTEXITCODE -ne 0) { throw 'Class packaging failed' }
-} finally {
-    Pop-Location
-}
+& jar cf $programJar -C $classes .
+if ($LASTEXITCODE -ne 0) { throw 'Class packaging failed' }
 
 Write-Output '=== create DEX ==='
-& java -cp $r8Jar com.android.tools.r8.D8 `
-    --min-api 26 --lib $androidJar --output $dex $programJar
+& java -XX:ActiveProcessorCount=2 -Xmx512m -cp $d8Jar com.android.tools.r8.D8 --min-api $minSdk --lib $androidJar --output $dex $programJar
 if ($LASTEXITCODE -ne 0) { throw 'D8 failed' }
 
 Write-Output '=== package APK ==='
 $resourceApk = Join-Path $buildRoot 'resources.apk'
-& (Join-Path $buildTools 'aapt2.exe') link `
-    -o $resourceApk `
-    -I $androidJar `
-    --manifest (Join-Path $projectRoot 'AndroidManifest.xml') `
-    --min-sdk-version 26 `
-    --target-sdk-version 33 `
-    --version-code 4 `
-    --version-name 1.1.0 `
-    --auto-add-overlay
+& $aapt link -o $resourceApk -I $androidJar --manifest $manifestPath --auto-add-overlay
 if ($LASTEXITCODE -ne 0) { throw 'aapt2 link failed' }
+& jar uf $resourceApk -C $dex classes.dex
+if ($LASTEXITCODE -ne 0) { throw 'Unable to add classes.dex' }
 
-$unsignedApk = Join-Path $buildRoot 'sms-reliable-outbox-unsigned.apk'
-Copy-Item -LiteralPath $resourceApk -Destination $unsignedApk
-Push-Location $dex
-try {
-    & jar uf $unsignedApk classes.dex
-    if ($LASTEXITCODE -ne 0) { throw 'Unable to add classes.dex' }
-} finally {
-    Pop-Location
-}
-
-$alignedApk = Join-Path $buildRoot 'sms-reliable-outbox-aligned.apk'
-& (Join-Path $buildTools 'zipalign.exe') -f 4 $unsignedApk $alignedApk
+$alignedApk = Join-Path $buildRoot 'aligned.apk'
+& $zipalign 4 $resourceApk $alignedApk
 if ($LASTEXITCODE -ne 0) { throw 'zipalign failed' }
-
-Write-Output '=== sign and verify APK ==='
-if (-not (Test-Path -LiteralPath $keystore)) {
-    New-Item -ItemType Directory -Path (Split-Path -Parent $keystore) -Force | Out-Null
-    & keytool -genkeypair -keystore $keystore -storetype JKS `
-        -storepass $storePassword -keypass $storePassword -alias $keyAlias `
-        -keyalg RSA -keysize 3072 -validity 10000 `
-        -dname 'CN=Fortytwoo SMS Reliable Outbox,O=Fortytwoo,C=CN' -noprompt
-    if ($LASTEXITCODE -ne 0) { throw 'Key generation failed' }
+& $zipalign -c 4 $alignedApk
+if ($LASTEXITCODE -ne 0) { throw 'Alignment verification failed' }
+if ($Unsigned) {
+    $unsignedApk = Join-Path $dist "sms-reliable-outbox-v$version-unsigned.apk"
+    Move-Item -LiteralPath $alignedApk -Destination $unsignedApk
+    Write-Output "path=$unsignedApk"
+    Write-Output "sha256=$((Get-FileHash -LiteralPath $unsignedApk -Algorithm SHA256).Hash.ToLowerInvariant())"
+    return
 }
 
-$signedApk = Join-Path $dist 'sms-reliable-outbox-v1.1.0.apk'
-& (Join-Path $buildTools 'apksigner.bat') sign `
-    --ks $keystore `
-    --ks-key-alias $keyAlias `
-    --ks-pass "pass:$storePassword" `
-    --key-pass "pass:$storePassword" `
-    --out $signedApk `
-    $alignedApk
-if ($LASTEXITCODE -ne 0) { throw 'APK signing failed' }
-& (Join-Path $buildTools 'apksigner.bat') verify --verbose --print-certs $signedApk
+Write-Output "=== sign and verify $variant APK ==="
+$candidate = Join-Path $buildRoot 'candidate.apk'
+try {
+    if ($TestSigning) {
+        $keystore = Join-Path $buildRoot 'ephemeral.p12'
+        $keyAlias = 'test-only'
+        $storePassName = "SMS_OUTBOX_TEMP_$runId"
+        $keyPassName = $storePassName
+        [Environment]::SetEnvironmentVariable($storePassName, [guid]::NewGuid().ToString('N'))
+        $testKeyArgs = @(
+            '-genkeypair', '-keystore', $keystore, '-storetype', 'PKCS12',
+            '-storepass:env', $storePassName, '-alias', $keyAlias,
+            '-keyalg', 'RSA', '-keysize', '2048', '-validity', '30',
+            '-dname', 'CN=SMS Outbox Local Test Only', '-noprompt'
+        )
+        & keytool @testKeyArgs
+        if ($LASTEXITCODE -ne 0) { throw 'Test key generation failed' }
+    }
+    $signArgs = @(
+        'sign', '--ks', $keystore, '--ks-key-alias', $keyAlias,
+        '--ks-pass', "env:$storePassName", '--key-pass', "env:$keyPassName",
+        '--v4-signing-enabled', 'false', '--out', $candidate, $alignedApk
+    )
+    & java -jar $signerJar @signArgs
+    if ($LASTEXITCODE -ne 0) { throw 'APK signing failed' }
+} finally {
+    if ($TestSigning) {
+        [Environment]::SetEnvironmentVariable($storePassName, $null)
+        if (Test-Path -LiteralPath $keystore -PathType Leaf) {
+            Remove-Item -LiteralPath $keystore -Force
+        }
+    }
+}
+$verification = & java -jar $signerJar verify --verbose --print-certs $candidate
 if ($LASTEXITCODE -ne 0) { throw 'APK verification failed' }
-
-$hash = (Get-FileHash -LiteralPath $signedApk -Algorithm SHA256).Hash.ToLowerInvariant()
+$certs = @($verification | ForEach-Object {
+    if ($_ -match '^Signer #\d+ certificate SHA-256 digest: ([0-9a-f]{64})$') { $Matches[1] }
+})
+if ($certs.Count -ne 1 -or (-not $TestSigning -and $certs[0] -ne $expectedCert)) {
+    Remove-Item -LiteralPath $candidate -Force
+    throw 'Unexpected APK signing certificate. No distribution files created.'
+}
+Write-Output "certificate_sha256=$($certs[0])"
+$suffix = if ($TestSigning) { '-test' } else { '' }
+$signedApk = Join-Path $dist "sms-reliable-outbox-v$version$suffix.apk"
+Move-Item -LiteralPath $candidate -Destination $signedApk
 Write-Output "path=$signedApk"
-Write-Output "sha256=$hash"
+Write-Output "sha256=$((Get-FileHash -LiteralPath $signedApk -Algorithm SHA256).Hash.ToLowerInvariant())"
 
 Write-Output '=== package Magisk systemizer payload ==='
-$moduleStage = Join-Path $buildRoot 'magisk-module'
-$moduleSystemApp = Join-Path $moduleStage 'system\priv-app\SmsReliableOutbox'
-New-Item -ItemType Directory -Path $moduleSystemApp -Force | Out-Null
-Copy-Item -LiteralPath (Join-Path $projectRoot 'magisk\module.prop') -Destination $moduleStage
-Copy-Item -LiteralPath (Join-Path $projectRoot 'magisk\service.sh') -Destination $moduleStage
-Copy-Item -LiteralPath $signedApk -Destination (Join-Path $moduleSystemApp 'SmsReliableOutbox.apk')
-$moduleZip = Join-Path $dist 'sms-reliable-outbox-systemizer-v1.1.0.zip'
-Compress-Archive -Path (Join-Path $moduleStage '*') -DestinationPath $moduleZip -Force
-$moduleHash = (Get-FileHash -LiteralPath $moduleZip -Algorithm SHA256).Hash.ToLowerInvariant()
+$moduleZip = Join-Path $dist "sms-reliable-outbox-systemizer-v$version$suffix.zip"
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$archive = [IO.Compression.ZipFile]::Open($moduleZip, [IO.Compression.ZipArchiveMode]::Create)
+try {
+    [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $moduleProperties, 'module.prop') | Out-Null
+    $entry = 'system/priv-app/SmsReliableOutbox/SmsReliableOutbox.apk'
+    [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $signedApk, $entry) | Out-Null
+} finally {
+    $archive.Dispose()
+}
 Write-Output "module_path=$moduleZip"
-Write-Output "module_sha256=$moduleHash"
+Write-Output "module_sha256=$((Get-FileHash -LiteralPath $moduleZip -Algorithm SHA256).Hash.ToLowerInvariant())"
