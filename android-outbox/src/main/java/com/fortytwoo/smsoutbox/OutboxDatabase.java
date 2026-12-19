@@ -7,12 +7,51 @@ import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteOpenHelper;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 
 final class OutboxDatabase extends SQLiteOpenHelper {
     private static final String DATABASE_NAME = "reliable-outbox.db";
-    private static final int DATABASE_VERSION = 1;
+    private static final int DATABASE_VERSION = 2;
     private static final String CURSOR_KEY = "last_scanned_sms_id";
+
+    private static final String GENERATION = "configuration_generation";
+    private static final String ENDPOINT = "relay_endpoint";
+    private static final String SEALED_KEY = "encrypted_api_key";
+    private static final String SCAN_SINCE = "scan_since_ms";
+    private static final String AUTH_REJECTED =
+            "state = 'pending' AND last_error IN ('http_401', 'http_403')";
+
+    static final class State {
+        final String generation;
+        final String endpoint;
+        final String sealedKey;
+        final long afterId;
+        final long since;
+
+        State(Map<String, String> values) {
+            generation = values.getOrDefault(GENERATION, "");
+            endpoint = values.get(ENDPOINT);
+            sealedKey = values.get(SEALED_KEY);
+            afterId = number(values.get(CURSOR_KEY));
+            since = generation.isEmpty() ? 0 : number(values.get(SCAN_SINCE));
+        }
+
+        boolean canScan() {
+            // A legacy zero could be either an explicit replay or a failed first lookup.
+            return generation.isEmpty() ? afterId > 0 : afterId >= 0 && since >= 0;
+        }
+
+        private static long number(String value) {
+            try {
+                return Long.parseLong(value);
+            } catch (NumberFormatException ignored) {
+                return -1;
+            }
+        }
+    }
 
     static final class PendingItem {
         final long rowId;
@@ -27,14 +66,14 @@ final class OutboxDatabase extends SQLiteOpenHelper {
     }
 
     static final class Stats {
-        final long lastScannedSmsId;
         final int pending;
         final int delivered;
+        final boolean authorizationFailed;
 
-        Stats(long lastScannedSmsId, int pending, int delivered) {
-            this.lastScannedSmsId = lastScannedSmsId;
+        Stats(int pending, int delivered, boolean authorizationFailed) {
             this.pending = pending;
             this.delivered = delivered;
+            this.authorizationFailed = authorizationFailed;
         }
     }
 
@@ -57,6 +96,7 @@ final class OutboxDatabase extends SQLiteOpenHelper {
                         + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
                         + "sms_id INTEGER NOT NULL UNIQUE,"
                         + "received_at_ms INTEGER NOT NULL,"
+                        + "source_received_at TEXT NOT NULL DEFAULT '',"
                         + "sender TEXT NOT NULL,"
                         + "content TEXT NOT NULL,"
                         + "subscription_id INTEGER NOT NULL,"
@@ -75,59 +115,95 @@ final class OutboxDatabase extends SQLiteOpenHelper {
 
     @Override
     public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
-        throw new IllegalStateException("Unsupported database upgrade " + oldVersion + " -> " + newVersion);
+        if (oldVersion != 1 || newVersion != 2) {
+            throw new IllegalStateException("Unsupported database upgrade " + oldVersion + " -> " + newVersion);
+        }
+        // SQLiteOpenHelper wraps the upgrade in one transaction. The original
+        // wall time was never saved by v1. Freeze it once in the upgrade zone.
+        db.execSQL("ALTER TABLE outbox ADD COLUMN source_received_at TEXT NOT NULL DEFAULT ''");
+        db.execSQL("UPDATE outbox SET source_received_at = COALESCE("
+                + "strftime('%Y-%m-%d %H:%M:%S', received_at_ms / 1000, 'unixepoch', 'localtime'),"
+                + "CAST(received_at_ms AS TEXT)), last_error = '' WHERE state = 'pending'");
+        db.update("outbox", clearedPayload(), "state = 'delivered'", new String[0]);
     }
 
-    synchronized long getLastScannedSmsId() {
-        SQLiteDatabase db = getReadableDatabase();
-        try (Cursor cursor = db.query(
-                "metadata", new String[]{"value"}, "key = ?",
-                new String[]{CURSOR_KEY}, null, null, null)) {
-            if (!cursor.moveToFirst()) {
-                return 0L;
-            }
-            try {
-                return Long.parseLong(cursor.getString(0));
-            } catch (NumberFormatException ignored) {
-                return 0L;
+    synchronized State state() {
+        return readState(getReadableDatabase());
+    }
+
+    private static State readState(SQLiteDatabase db) {
+        Map<String, String> values = new HashMap<>();
+        try (Cursor cursor = db.query("metadata", new String[]{"key", "value"},
+                null, null, null, null, null)) {
+            while (cursor.moveToNext()) {
+                values.put(cursor.getString(0), cursor.getString(1));
             }
         }
+        return new State(values);
     }
 
-    synchronized void resetCursor(long smsId) {
+    synchronized void configure(String endpoint, String sealedKey, Long newCursor, long since) {
+        if (newCursor != null && (newCursor < 0 || since < 0)) {
+            throw new IllegalArgumentException("invalid_scan_baseline");
+        }
         SQLiteDatabase db = getWritableDatabase();
         db.beginTransaction();
         try {
-            db.delete("outbox", "state = 'pending'", null);
-            putMetadata(db, CURSOR_KEY, Long.toString(Math.max(0L, smsId)));
+            if (newCursor != null) {
+                putMetadata(db, CURSOR_KEY, Long.toString(newCursor));
+                putMetadata(db, SCAN_SINCE, Long.toString(since));
+            } else {
+                State current = readState(db);
+                if (!current.canScan()) throw new IllegalStateException("missing_scan_baseline");
+                // Preserve progress made while the new key was being sealed.
+                putMetadata(db, SCAN_SINCE, Long.toString(current.since));
+            }
+            putMetadata(db, ENDPOINT, endpoint);
+            putMetadata(db, SEALED_KEY, sealedKey);
+            putMetadata(db, GENERATION, UUID.randomUUID().toString());
+            // Rejection applies to the previous configuration. Keep retry history
+            // and leave unrelated network/provider backoff unchanged.
+            ContentValues retry = new ContentValues();
+            retry.put("next_attempt_at_ms", 0L);
+            retry.put("last_error", "");
+            db.update("outbox", retry, AUTH_REJECTED, new String[0]);
             db.setTransactionSuccessful();
         } finally {
             db.endTransaction();
         }
     }
 
-    synchronized int enqueueAndAdvance(List<MessageRecord> messages) {
-        return enqueue(messages, true);
+    synchronized int enqueueAndAdvance(List<MessageRecord> messages, State expected) {
+        return enqueue(messages, expected, true);
     }
 
-    synchronized int enqueueWithoutAdvancingCursor(List<MessageRecord> messages) {
-        return enqueue(messages, false);
+    synchronized int enqueueWithoutAdvancingCursor(List<MessageRecord> messages, State expected) {
+        return enqueue(messages, expected, false);
     }
 
-    private int enqueue(List<MessageRecord> messages, boolean advanceCursor) {
+    private int enqueue(List<MessageRecord> messages, State expected, boolean advanceCursor) {
         if (messages.isEmpty()) {
             return 0;
         }
         SQLiteDatabase db = getWritableDatabase();
         int inserted = 0;
-        long maxId = getLastScannedSmsId();
         db.beginTransaction();
         try {
+            State current = readState(db);
+            if (!current.generation.equals(expected.generation)) {
+                return 0;
+            }
+            if (advanceCursor && (!current.canScan() || current.afterId != expected.afterId
+                    || current.since != expected.since)) {
+                return 0;
+            }
+            long maxId = current.afterId;
             long now = System.currentTimeMillis();
             for (MessageRecord message : messages) {
                 ContentValues values = new ContentValues();
                 values.put("sms_id", message.smsId);
                 values.put("received_at_ms", message.receivedAtMillis);
+                values.put("source_received_at", message.sourceReceivedAt);
                 values.put("sender", message.sender);
                 values.put("content", message.content);
                 values.put("subscription_id", message.subscriptionId);
@@ -141,6 +217,10 @@ final class OutboxDatabase extends SQLiteOpenHelper {
                         "outbox", null, values, SQLiteDatabase.CONFLICT_IGNORE);
                 if (row != -1L) {
                     inserted++;
+                } else if (!alreadyQueued(db, message.smsId)) {
+                    // IGNORE can suppress constraints other than the unique
+                    // SMS id. Only an actual duplicate can advance the cursor.
+                    throw new IllegalStateException("outbox_write_failed");
                 }
                 maxId = Math.max(maxId, message.smsId);
             }
@@ -154,20 +234,30 @@ final class OutboxDatabase extends SQLiteOpenHelper {
         return inserted;
     }
 
-    synchronized List<PendingItem> due(long nowMillis, int limit) {
+    private static boolean alreadyQueued(SQLiteDatabase db, long smsId) {
+        try (Cursor cursor = db.query("outbox", new String[]{"id"}, "sms_id = ?",
+                new String[]{Long.toString(smsId)}, null, null, null)) {
+            return cursor.moveToFirst();
+        }
+    }
+
+    synchronized List<PendingItem> due(long nowMillis, int limit, String generation) {
         List<PendingItem> result = new ArrayList<>();
         SQLiteDatabase db = getReadableDatabase();
         try (Cursor cursor = db.query(
                 "outbox",
                 new String[]{
                         "id", "sms_id", "received_at_ms", "sender", "content",
-                        "subscription_id", "sim_info", "attempts"
+                        "subscription_id", "sim_info", "attempts", "source_received_at"
                 },
-                "state = 'pending' AND next_attempt_at_ms <= ?",
-                new String[]{Long.toString(nowMillis)},
+                "state = 'pending' AND next_attempt_at_ms <= ? "
+                        + "AND COALESCE((SELECT value FROM metadata WHERE key = ?), '') = ?",
+                new String[]{Long.toString(nowMillis), GENERATION, generation},
                 null,
                 null,
-                "sms_id ASC",
+                // Live broadcasts use negative durable IDs. Preserve their
+                // priority over history scans, in arrival order within each.
+                "CASE WHEN sms_id < 0 THEN 0 ELSE 1 END, id ASC",
                 Integer.toString(Math.max(1, limit)))) {
             while (cursor.moveToNext()) {
                 MessageRecord message = new MessageRecord(
@@ -176,27 +266,46 @@ final class OutboxDatabase extends SQLiteOpenHelper {
                         cursor.getString(3),
                         cursor.getString(4),
                         cursor.getInt(5),
-                        cursor.getString(6));
+                        cursor.getString(6),
+                        cursor.getString(8));
                 result.add(new PendingItem(cursor.getLong(0), message, cursor.getInt(7)));
             }
         }
         return result;
     }
 
-    synchronized void markDelivered(long rowId, long nowMillis) {
+    private static ContentValues clearedPayload() {
+        // Retain only the queue identity and counters needed for dedup and
+        // status after ACK. The delivery client never reads these rows again.
         ContentValues values = new ContentValues();
-        values.put("state", "delivered");
-        values.put("delivered_at_ms", nowMillis);
+        values.put("sender", "");
+        values.put("content", "");
+        values.put("subscription_id", -1);
+        values.put("sim_info", "");
+        values.put("source_received_at", "");
+        values.put("received_at_ms", 0);
         values.put("last_error", "");
-        getWritableDatabase().update("outbox", values, "id = ?", new String[]{Long.toString(rowId)});
+        return values;
     }
 
-    synchronized void markFailed(long rowId, int attempts, long nextAttemptAt, String error) {
+    synchronized void markDelivered(long rowId, long nowMillis) {
+        ContentValues values = clearedPayload();
+        values.put("state", "delivered");
+        values.put("delivered_at_ms", nowMillis);
+        getWritableDatabase().update("outbox", values, "id = ? AND state = 'pending'",
+                new String[]{Long.toString(rowId)});
+    }
+
+    synchronized boolean markFailed(long rowId, int attempts, long nextAttemptAt,
+                                    String error, String generation) {
         ContentValues values = new ContentValues();
         values.put("attempts", attempts);
         values.put("next_attempt_at_ms", nextAttemptAt);
         values.put("last_error", safeError(error));
-        getWritableDatabase().update("outbox", values, "id = ?", new String[]{Long.toString(rowId)});
+        return getWritableDatabase().update("outbox", values,
+                "id = ? AND state = 'pending' "
+                        + "AND COALESCE((SELECT value FROM metadata WHERE key = ?), '') = ?",
+                new String[]{Long.toString(rowId), GENERATION, generation}) == 1;
     }
 
     synchronized void pruneDelivered(long olderThanMillis) {
@@ -207,17 +316,15 @@ final class OutboxDatabase extends SQLiteOpenHelper {
     }
 
     synchronized Stats stats() {
-        SQLiteDatabase db = getReadableDatabase();
-        int pending = scalarCount(db, "state = 'pending'");
-        int delivered = scalarCount(db, "state = 'delivered'");
-        return new Stats(getLastScannedSmsId(), pending, delivered);
-    }
-
-    private static int scalarCount(SQLiteDatabase db, String selection) {
-        try (Cursor cursor = db.query(
-                "outbox", new String[]{"COUNT(*)"}, selection,
+        try (Cursor cursor = getReadableDatabase().query(
+                "outbox", new String[]{
+                        "COUNT(CASE WHEN state = 'pending' THEN 1 END)",
+                        "COUNT(CASE WHEN state = 'delivered' THEN 1 END)",
+                        "COUNT(CASE WHEN " + AUTH_REJECTED + " THEN 1 END)"
+                }, null,
                 null, null, null, null)) {
-            return cursor.moveToFirst() ? cursor.getInt(0) : 0;
+            if (!cursor.moveToFirst()) throw new IllegalStateException("queue_status_unavailable");
+            return new Stats(cursor.getInt(0), cursor.getInt(1), cursor.getInt(2) != 0);
         }
     }
 
@@ -225,7 +332,9 @@ final class OutboxDatabase extends SQLiteOpenHelper {
         ContentValues values = new ContentValues();
         values.put("key", key);
         values.put("value", value);
-        db.insertWithOnConflict("metadata", null, values, SQLiteDatabase.CONFLICT_REPLACE);
+        if (db.insertWithOnConflict("metadata", null, values, SQLiteDatabase.CONFLICT_REPLACE) == -1) {
+            throw new IllegalStateException("metadata_write_failed");
+        }
     }
 
     private static String safeError(String error) {

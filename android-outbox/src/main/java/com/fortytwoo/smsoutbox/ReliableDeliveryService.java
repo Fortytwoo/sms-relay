@@ -1,20 +1,27 @@
 package com.fortytwoo.smsoutbox;
 
+import android.Manifest;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.net.Uri;
 import android.os.IBinder;
 import android.os.PowerManager;
+import android.os.SystemClock;
+import android.provider.Settings;
 import android.util.Log;
 
 import java.util.List;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -27,9 +34,13 @@ public final class ReliableDeliveryService extends Service {
     private static final long POLL_INTERVAL_SECONDS = 30L;
     private static final long BETWEEN_REQUESTS_MS = 5_000L;
     private static final long DELIVERED_RETENTION_MS = 7L * 24L * 3_600_000L;
+    private static final String PERMISSION_REQUIRED = "请在设置中允许短信权限";
+    private static final String AUTH_FAILED = "授权失败，请检查转发密钥";
 
-    private final AtomicBoolean processing = new AtomicBoolean(false);
-    private ScheduledExecutorService executor;
+    private final AtomicBoolean kickQueued = new AtomicBoolean(false);
+    private volatile ScheduledExecutorService executor;
+    private volatile boolean stopping;
+    private long nextRequestAt;
     private OutboxDatabase database;
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback networkCallback;
@@ -37,14 +48,21 @@ public final class ReliableDeliveryService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        try {
+            createChannel();
+            startForeground(NOTIFICATION_ID, notification("正在启动", false));
+        } catch (IllegalStateException | SecurityException error) {
+            Log.w(TAG, "foreground start unavailable: " + error.getClass().getSimpleName());
+            stopping = true;
+            stopSelf();
+            return;
+        }
         database = new OutboxDatabase(this);
         connectivityManager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
-        createChannel();
-        startForeground(NOTIFICATION_ID, notification("Starting reliable delivery"));
         executor = Executors.newSingleThreadScheduledExecutor();
         executor.scheduleWithFixedDelay(
                 this::processSafely,
-                0,
+                POLL_INTERVAL_SECONDS,
                 POLL_INTERVAL_SECONDS,
                 TimeUnit.SECONDS);
         registerNetworkCallback();
@@ -53,6 +71,9 @@ public final class ReliableDeliveryService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        if (stopping) {
+            return START_NOT_STICKY;
+        }
         kick();
         return START_STICKY;
     }
@@ -64,6 +85,7 @@ public final class ReliableDeliveryService extends Service {
 
     @Override
     public void onDestroy() {
+        stopping = true;
         if (connectivityManager != null && networkCallback != null) {
             try {
                 connectivityManager.unregisterNetworkCallback(networkCallback);
@@ -72,10 +94,9 @@ public final class ReliableDeliveryService extends Service {
             }
         }
         if (executor != null) {
-            executor.shutdownNow();
-        }
-        if (database != null) {
-            database.close();
+            // Close only after an in-flight acknowledgement has finished, off the main thread.
+            executor.execute(database::close);
+            executor.shutdown();
         }
         super.onDestroy();
     }
@@ -106,88 +127,139 @@ public final class ReliableDeliveryService extends Service {
 
     private void kick() {
         ScheduledExecutorService current = executor;
-        if (current != null && !current.isShutdown()) {
-            current.execute(this::processSafely);
+        if (stopping || current == null || !kickQueued.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            current.execute(() -> {
+                kickQueued.set(false);
+                processSafely();
+            });
+        } catch (RejectedExecutionException ignored) {
+            // A connectivity callback can race with onDestroy.
+            kickQueued.set(false);
         }
     }
 
     private void processSafely() {
-        if (!processing.compareAndSet(false, true)) {
+        if (stopping) {
             return;
         }
-        Log.d(TAG, "delivery cycle started");
         PowerManager.WakeLock wakeLock = null;
         try {
             PowerManager powerManager = (PowerManager) getSystemService(Context.POWER_SERVICE);
             if (powerManager != null) {
                 wakeLock = powerManager.newWakeLock(
                         PowerManager.PARTIAL_WAKE_LOCK, "smsoutbox:delivery");
+                wakeLock.setReferenceCounted(false);
                 wakeLock.acquire(120_000L);
             }
+        } catch (SecurityException error) {
+            Log.w(TAG, "wake lock unavailable");
+        }
+        try {
             processOnce();
-        } catch (Throwable error) {
-            Log.e(TAG, "delivery cycle failed: " + safe(error));
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        } catch (Exception error) {
+            Log.e(TAG, "delivery cycle failed: " + error.getClass().getSimpleName());
+            updateNotification("暂时无法处理短信，将自动重试", false);
         } finally {
             if (wakeLock != null && wakeLock.isHeld()) {
                 wakeLock.release();
             }
-            processing.set(false);
         }
     }
 
-    private void processOnce() throws Exception {
-        SecureConfig.Value config = SecureConfig.load(this);
+    private void processOnce() throws InterruptedException {
+        // Expire acknowledged queue records even while offline or the keystore is unavailable.
+        database.pruneDelivered(System.currentTimeMillis() - DELIVERED_RETENTION_MS);
+        OutboxDatabase.State state = database.state();
+        SecureConfig.Value config = SecureConfig.load(this, state);
         if (config == null) {
-            updateNotification("Waiting for secure configuration");
+            updateNotification(SecureConfig.isConfigured(this, state)
+                    ? "转发配置不可用，请检查密钥" : "等待配置转发服务", false);
             return;
         }
 
-        long cursor = database.getLastScannedSmsId();
-        List<MessageRecord> scanned = SmsScanner.scanAfter(this, cursor);
-        Log.d(TAG, "scan completed after_id=" + cursor + " found=" + scanned.size());
-        int inserted = database.enqueueAndAdvance(scanned);
-        if (inserted > 0) {
-            Log.i(TAG, "queued new messages count=" + inserted);
+        String scanIssue = scanInbox(state);
+        if (stopping || !state.generation.equals(database.state().generation)) {
+            return;
         }
-
-        OutboxDatabase.Stats before = database.stats();
-        updateNotification("Pending " + before.pending + ", cursor " + before.lastScannedSmsId);
         if (!networkValidated()) {
-            if (before.pending > 0) {
-                Log.i(TAG, "network unavailable; pending=" + before.pending);
-            }
+            showStatus(scanIssue, "等待联网");
             return;
         }
 
         RelayClient client = new RelayClient();
-        List<OutboxDatabase.PendingItem> due = database.due(System.currentTimeMillis(), 20);
-        for (int index = 0; index < due.size(); index++) {
-            OutboxDatabase.PendingItem item = due.get(index);
+        List<OutboxDatabase.PendingItem> due = database.due(System.currentTimeMillis(), 20, state.generation);
+        if (!due.isEmpty()) {
+            showStatus(scanIssue, "正在转发");
+        }
+        String status = "";
+        for (OutboxDatabase.PendingItem item : due) {
+            // Both network callbacks and incoming broadcasts can trigger adjacent cycles.
+            long wait;
+            while (!stopping && (wait = nextRequestAt - SystemClock.elapsedRealtime()) > 0) {
+                Thread.sleep(wait);
+            }
+            if (stopping || !state.generation.equals(database.state().generation)) {
+                return;
+            }
+            if (!networkValidated()) {
+                status = "等待联网";
+                break;
+            }
             RelayClient.Result result = client.deliver(config, item.message);
+            nextRequestAt = SystemClock.elapsedRealtime() + BETWEEN_REQUESTS_MS;
             long now = System.currentTimeMillis();
             if (result.success) {
                 database.markDelivered(item.rowId, now);
-                Log.i(TAG, "delivered sms_id=" + item.message.smsId
-                        + " relay_id=" + result.relayId
-                        + " duplicate=" + result.duplicate);
             } else {
+                // An old, rejected credential must not delay the replacement credential.
                 int attempts = item.attempts + 1;
                 long delay = BackoffPolicy.delayMillis(attempts);
-                database.markFailed(item.rowId, attempts, now + delay, result.error);
-                Log.w(TAG, "delivery deferred sms_id=" + item.message.smsId
-                        + " attempts=" + attempts
-                        + " retry_in_ms=" + delay
-                        + " error=" + result.error);
+                if (!database.markFailed(item.rowId, attempts, now + delay, result.error, state.generation)) {
+                    return;
+                }
+                status = "http_401".equals(result.error) || "http_403".equals(result.error)
+                        ? AUTH_FAILED : "转发失败，将自动重试";
                 break;
             }
-            if (index + 1 < due.size()) {
-                Thread.sleep(BETWEEN_REQUESTS_MS);
-            }
         }
+        showStatus(scanIssue, status);
+    }
 
-        database.pruneDelivered(System.currentTimeMillis() - DELIVERED_RETENTION_MS);
-        OutboxDatabase.Stats after = database.stats();
-        updateNotification("Pending " + after.pending + ", delivered " + after.delivered);
+    private String scanInbox(OutboxDatabase.State state) {
+        if (!state.canScan()) {
+            return "请重新配置短信扫描起点";
+        }
+        if (checkSelfPermission(Manifest.permission.READ_SMS) != PackageManager.PERMISSION_GRANTED) {
+            return PERMISSION_REQUIRED;
+        }
+        try {
+            List<MessageRecord> messages = SmsScanner.scanAfter(this, state.afterId, state.since);
+            database.enqueueAndAdvance(messages, state);
+        } catch (SecurityException denied) {
+            return PERMISSION_REQUIRED;
+        } catch (RuntimeException unavailable) {
+            // A failed query or rolled-back scan must not block earlier pending messages.
+            Log.w(TAG, "inbox scan unavailable: " + unavailable.getClass().getSimpleName());
+            return "暂时无法扫描收件箱，将自动重试";
+        }
+        return checkSelfPermission(Manifest.permission.RECEIVE_SMS) == PackageManager.PERMISSION_GRANTED
+                ? "" : PERMISSION_REQUIRED;
+    }
+
+    private void showStatus(String scanIssue, String status) {
+        OutboxDatabase.Stats stats = database.stats();
+        String count = "待转发 " + stats.pending + " 条";
+        String prefix = scanIssue.isEmpty() ? status : scanIssue;
+        if (prefix.isEmpty() && stats.authorizationFailed) prefix = AUTH_FAILED;
+        String text = prefix.isEmpty()
+                ? count + " · 近 7 天已确认 " + stats.delivered + " 条"
+                : prefix + " · " + count;
+        updateNotification(text, PERMISSION_REQUIRED.equals(scanIssue));
     }
 
     private boolean networkValidated() {
@@ -195,6 +267,9 @@ public final class ReliableDeliveryService extends Service {
             return false;
         }
         Network active = connectivityManager.getActiveNetwork();
+        if (active == null) {
+            return false;
+        }
         NetworkCapabilities capabilities = connectivityManager.getNetworkCapabilities(active);
         return capabilities != null
                 && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
@@ -206,34 +281,41 @@ public final class ReliableDeliveryService extends Service {
         if (manager != null) {
             NotificationChannel channel = new NotificationChannel(
                     CHANNEL_ID,
-                    "SMS reliable delivery",
+                    "短信转发",
                     NotificationManager.IMPORTANCE_LOW);
-            channel.setDescription("Durable SMS outbox and retry status");
+            channel.setDescription("显示待转发短信和重试状态");
             manager.createNotificationChannel(channel);
         }
     }
 
-    private Notification notification(String text) {
-        return new Notification.Builder(this, CHANNEL_ID)
+    private Notification notification(String text, boolean permissionRequired) {
+        Notification.Builder builder = new Notification.Builder(this, CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.stat_notify_sync)
-                .setContentTitle("SMS reliable delivery")
+                .setContentTitle("短信转发")
                 .setContentText(text)
+                .setVisibility(Notification.VISIBILITY_SECRET)
                 .setOngoing(true)
-                .setOnlyAlertOnce(true)
-                .build();
-    }
-
-    private void updateNotification(String text) {
-        NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-        if (manager != null) {
-            manager.notify(NOTIFICATION_ID, notification(text));
+                .setOnlyAlertOnce(true);
+        if (permissionRequired) {
+            Intent settings = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.fromParts("package", getPackageName(), null));
+            builder.setContentIntent(PendingIntent.getActivity(this, 0, settings, PendingIntent.FLAG_IMMUTABLE));
         }
+        return builder.build();
     }
 
-    private static String safe(Throwable error) {
-        String message = error.getMessage();
-        String result = error.getClass().getSimpleName() + ":" + (message == null ? "unknown" : message);
-        result = result.replace('\n', ' ').replace('\r', ' ');
-        return result.substring(0, Math.min(240, result.length()));
+    private void updateNotification(String text, boolean permissionRequired) {
+        if (stopping) {
+            return;
+        }
+        try {
+            NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (manager != null) {
+                manager.notify(NOTIFICATION_ID, notification(text, permissionRequired));
+            }
+        } catch (RuntimeException error) {
+            // A denied or unavailable notification must not block delivery.
+            Log.w(TAG, "notification unavailable: " + error.getClass().getSimpleName());
+        }
     }
 }

@@ -1,12 +1,15 @@
-.git/
-.venv/
-**/__pycache__/
-data/
-backups/
-.env
-.env.*
-mailboxes.json
-*.db
-*.db-*
-android-outbox/signing/
-android-outbox/build/
+# Only ship server sources and public assets to the builder.
+**
+!app.py
+!central_auth.py
+!mail_receiver.py
+!mailbox_config.py
+!web/
+web/**
+!web/index.html
+!web/login-visual.svg
+!web/app.js
+!web/app.css
+!web/copy.html
+!web/copy.js
+!web/copy.css

@@ -39,16 +39,17 @@ SMS Relay 只使用中央 OAuth 认证，不再包含直接飞书 OAuth、本地
 callback transaction 在首次有效消费时删除，因此重复 callback 不会再次兑换 code。
 错误响应和日志不包含 code、state、verifier、token 或中央返回的原始错误描述。
 
+复制页未登录时走 `/auth/login?copy_message_id=<id>`。仅接受 1 至 18 位正整数，编号随单次登录事务在服务端保存，成功后返回本站对应的 `copy?message_id=<id>`。回调里的额外编号不能修改目标。浏览器登录失败时回到登录页展示授权、过期或服务异常提示，协议调用保留结构化错误。
+
 ## 受保护接口
 
-网页 Session 访问 `/auth/session`、`/v1/messages` 或
-`/v1/platforms/identify` 时，后端执行中央 introspection。默认只缓存 5 秒正向结果：
+网页 Session 访问会话、消息、验证码、平台识别或邮箱接口时，后端执行中央 introspection。默认只缓存 5 秒正向结果。
 
-- `active=false`、client 不匹配、scope 不足或主体无效：删除本地 Session并返回未授权；
-- 中央超时、5xx、响应无法解析：fail closed，返回 `503`，不降级到 API 白名单；
-- access token 临近过期：在进程级锁内串行 refresh；
-- refresh 成功：access/refresh token 在同一 SQLite 事务中原子轮换；
-- `invalid_grant`：立即删除应用 Session，要求重新登录。
+- `active=false`、client 不匹配、scope 不足、主体无效或主体与原会话不一致时删除本地 Session 并拒绝访问。
+- 中央超时、5xx 或响应无法解析时返回 `503`，不会将临时故障误判为 grant 已被撤销。
+- 同一进程内按会话串行处理 refresh、内省和注销。等待锁或远程响应期间到期的会话不能续期。
+- refresh 成功后，在同一 SQLite 事务中有条件地轮换 access 和 refresh token。旧授权明确返回 `invalid_grant` 时删除本地 Session 并要求重新登录。
+- 邮箱配置及收发测试需要会话。变更和测试必须带与页面完全同源的 `Origin`，代理需保留非默认端口。
 
 短信写入和程序化读取仍使用彼此独立的 64 字符 API Key。这两类 API Key 是设备和
 服务间合同，不参与浏览器 OAuth，也不能用写入 Key 读取短信。
@@ -72,9 +73,7 @@ SQLite Session和浏览器 Cookie。若中央不可用，返回 `503` 并保留 
 client 列表仅包含 `author-order-web`，尚未包含 `sms-relay-web`。因此本仓库代码完成
 不等于中央入口授权已经切换，必须按上述顺序单独执行中央 grant 与策略启用。
 
-当前实测 `ys -> auth.midi.lizhijian.xyz:443` 在 TLS 握手阶段被
-`139.196.114.210` 重置，而 `s1` 本机可通过其代理访问。因此在把本改动部署到 `ys`
-之前，必须先打通该 backchannel；应用不会为此降级到旧鉴权。
+当时 `ys -> auth.midi.lizhijian.xyz:443` 在 TLS 握手阶段被重置，`s1` 可通过本机代理访问。该记录只描述历史环境。使用固定 IP 前需重新核实当前链路与证书。
 
 2026-08-26 双端包头抓取进一步确认：S1 正常回复 SYN-ACK，但公网链路在带 SNI
 ClientHello 后向 S1 注入来自 `ys` 方向的 RST；同一 IP 不带 SNI 时 TLS 可建立。

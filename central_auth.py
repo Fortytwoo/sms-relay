@@ -1,13 +1,24 @@
 from __future__ import annotations
 
-import json
 import ipaddress
+import json
 import threading
 import time
+from http.client import HTTPException
 from typing import Any, Callable
-from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urlsplit, urlunsplit
-from urllib.request import Request, urlopen
+from urllib.error import HTTPError
+from urllib.parse import SplitResult, parse_qs, urlencode, urlsplit, urlunsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+
+_MAX_RESPONSE_BYTES = 1024 * 1024
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    """Only the validated issuer endpoints may handle backchannel requests."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 class CentralAuthError(RuntimeError):
@@ -31,12 +42,67 @@ class CentralAuthInvalidGrant(CentralAuthRejected):
         super().__init__("invalid_grant", error_code="invalid_grant")
 
 
+def _visible_ascii(value: Any) -> bool:
+    return (
+        isinstance(value, str) and bool(value) and value.isascii()
+        and value.isprintable() and " " not in value
+    )
+
+
 def _string_set(value: Any) -> set[str]:
     if isinstance(value, str):
-        return {item for item in value.split() if item}
-    if isinstance(value, list):
-        return {str(item) for item in value if str(item)}
+        value = value.split()
+    if isinstance(value, list) and all(_visible_ascii(item) for item in value):
+        return set(value)
     return set()
+
+
+def _https_url(value: str) -> SplitResult:
+    # urlsplit would silently drop tabs and line breaks from an invalid URL.
+    if not _visible_ascii(value) or "#" in value or "\\" in value:
+        raise ValueError("invalid HTTPS URL")
+    parsed = urlsplit(value)
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.netloc.endswith(":")
+        or parsed.port == 0
+    ):
+        raise ValueError("invalid HTTPS URL")
+    return parsed
+
+
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return result
+
+
+def _invalid_json_number(_value: str) -> None:
+    raise ValueError("non-finite JSON number")
+
+
+def _read_response(response: Any, limit: int) -> bytes:
+    raw = response.read(limit + 1)
+    # HTTPResponse.read(n) may return short data without raising IncompleteRead.
+    remaining = getattr(response, "length", None)
+    if len(raw) > limit or (isinstance(remaining, int) and remaining > 0):
+        raise CentralAuthUnavailable("authorization_server_invalid_response")
+    return raw
+
+
+def _response_object(raw: bytes) -> dict[str, Any]:
+    try:
+        parsed = json.loads(
+            raw.decode("utf-8"), object_pairs_hook=_unique_object, parse_constant=_invalid_json_number
+        )
+    except (ValueError, RecursionError):
+        raise CentralAuthUnavailable("authorization_server_invalid_response") from None
+    if not isinstance(parsed, dict):
+        raise CentralAuthUnavailable("authorization_server_invalid_response")
+    return parsed
 
 
 def validate_token_response(
@@ -49,17 +115,18 @@ def validate_token_response(
     refresh_token = response.get("refresh_token")
     token_type = response.get("token_type")
     expires_in = response.get("expires_in")
-    if not isinstance(access_token, str) or not access_token:
+    if not _visible_ascii(access_token):
         raise CentralAuthRejected("missing_access_token")
-    if not isinstance(refresh_token, str) or not refresh_token:
+    if not _visible_ascii(refresh_token):
         raise CentralAuthRejected("missing_refresh_token")
     if not isinstance(token_type, str) or token_type.lower() != "bearer":
         raise CentralAuthRejected("invalid_token_type")
     if isinstance(expires_in, bool) or not isinstance(expires_in, (int, float)):
         raise CentralAuthRejected("invalid_token_expiry")
-    expires_in = int(expires_in)
-    if expires_in <= 0:
+    # Leave room for the current Unix timestamp in SQLite's signed INTEGER.
+    if not 1 <= expires_in < 2**62:
         raise CentralAuthRejected("invalid_token_expiry")
+    expires_in = int(expires_in)
     scope_value = response.get("scope") if "scope" in response else response.get("scopes")
     granted_scopes = _string_set(scope_value)
     if not required_scopes.issubset(granted_scopes):
@@ -89,16 +156,32 @@ def validate_introspection(
     scopes = _string_set(principal.get("scopes"))
     if not required_scopes.issubset(scopes):
         raise CentralAuthRejected("missing_required_scope")
-    subject = str(principal.get("unionId") or principal.get("id") or "")
-    if not subject:
+    subject = principal.get("unionId") or principal.get("id")
+    if type(subject) is int and subject > 0:
+        subject = str(subject)
+    if not isinstance(subject, str) or not subject.strip() or not subject.isprintable():
         raise CentralAuthRejected("missing_stable_subject")
+    def profile_text(key: str, default: str = "") -> str:
+        # Optional fields may be absent, structured, or contain escaped UTF-16
+        # surrogates that cannot be stored as SQLite TEXT.
+        value = principal.get(key)
+        if key.endswith("Id") and type(value) is int:
+            return str(value)
+        if not isinstance(value, str) or not value:
+            return default
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return default
+        return value
+
     return {
         "subject": subject,
-        "principal_id": str(principal.get("principalId") or ""),
-        "union_id": str(principal.get("unionId") or ""),
-        "open_id": str(principal.get("openId") or ""),
-        "name": str(principal.get("name") or "统一认证用户")[:128],
-        "avatar": str(principal.get("avatar") or "")[:2048],
+        "principal_id": profile_text("principalId"),
+        "union_id": profile_text("unionId"),
+        "open_id": profile_text("openId"),
+        "name": profile_text("name", "统一认证用户")[:128],
+        "avatar": profile_text("avatar")[:2048],
         "scopes": sorted(scopes),
     }
 
@@ -116,7 +199,7 @@ class CentralOAuthClient:
         backchannel_ip: str = "",
         timeout: float = 10.0,
         metadata_ttl_seconds: int = 300,
-        opener: Callable[..., Any] = urlopen,
+        opener: Callable[..., Any] | None = None,
     ):
         self.issuer = issuer.rstrip("/")
         self.client_id = client_id
@@ -127,24 +210,23 @@ class CentralOAuthClient:
         self.backchannel_ip = backchannel_ip.strip()
         self.timeout = timeout
         self.metadata_ttl_seconds = max(metadata_ttl_seconds, 1)
-        self._opener = opener
+        self._opener = opener if opener is not None else build_opener(_NoRedirect).open
         self._metadata: dict[str, Any] | None = None
         self._metadata_expires_at = 0.0
         self._metadata_lock = threading.Lock()
         self._validate_configuration()
 
     def _validate_configuration(self) -> None:
-        issuer = urlsplit(self.issuer)
-        if (
-            issuer.scheme != "https"
-            or not issuer.netloc
-            or issuer.username
-            or issuer.password
-            or issuer.query
-            or issuer.fragment
-        ):
+        try:
+            _https_url(self.issuer)
+        except ValueError:
+            raise ValueError("AUTH_ISSUER must be an HTTPS URL") from None
+        if "?" in self.issuer:
             raise ValueError("AUTH_ISSUER must be an HTTPS URL")
-        if not self.client_id or not self.audience or not self.scopes:
+        if (
+            not self.client_id.strip() or not self.audience.strip()
+            or not self.scopes or not all(_visible_ascii(scope) for scope in self.scopes)
+        ):
             raise ValueError("central OAuth client configuration is incomplete")
         if self.backchannel_ip:
             try:
@@ -157,16 +239,12 @@ class CentralOAuthClient:
             ("AUTH_REDIRECT_URI", self.redirect_uri),
             ("AUTH_POST_LOGOUT_REDIRECT_URI", self.post_logout_redirect_uri),
         ):
-            parsed = urlsplit(value)
-            if (
-                parsed.scheme != "https"
-                or not parsed.netloc
-                or parsed.username
-                or parsed.password
-                or parsed.fragment
-                or (name == "AUTH_REDIRECT_URI" and parsed.query)
-            ):
-                raise ValueError(f"{name} must be an HTTPS URL without a fragment")
+            try:
+                _https_url(value)
+            except ValueError:
+                raise ValueError(f"{name} must be an HTTPS URL without a fragment") from None
+            if name == "AUTH_REDIRECT_URI" and "?" in value:
+                raise ValueError("AUTH_REDIRECT_URI must not contain a query")
 
     def _request(
         self,
@@ -201,32 +279,26 @@ class CentralOAuthClient:
         )
         try:
             with self._opener(request, timeout=self.timeout) as response:
-                raw = response.read()
+                raw = _read_response(response, _MAX_RESPONSE_BYTES)
         except HTTPError as exc:
-            error_code = ""
             try:
-                error_payload = json.loads(exc.read(4096).decode("utf-8"))
-                if isinstance(error_payload, dict):
-                    error_code = str(error_payload.get("error") or "")
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                pass
-            if error_code == "invalid_grant":
-                raise CentralAuthInvalidGrant() from exc
-            if exc.code >= 500 or exc.code in {408, 429}:
-                raise CentralAuthUnavailable("authorization_server_unavailable") from exc
-            raise CentralAuthRejected(
-                "authorization_server_rejected_request",
-                error_code=error_code,
-            ) from exc
-        except (URLError, TimeoutError, OSError) as exc:
-            raise CentralAuthUnavailable("authorization_server_unavailable") from exc
+                with exc:
+                    # A transient failure never proves a grant has been revoked.
+                    if not 400 <= exc.code < 500 or exc.code in {408, 429}:
+                        raise CentralAuthUnavailable("authorization_server_unavailable") from None
+                    if exc.code == 400 and form is not None:
+                        error = _response_object(_read_response(exc, 4096)).get("error")
+                        if error == "invalid_grant":
+                            raise CentralAuthInvalidGrant() from None
+            except (HTTPException, OSError, ValueError):
+                raise CentralAuthUnavailable("authorization_server_unavailable") from None
+            raise CentralAuthRejected("authorization_server_rejected_request") from None
+        except (HTTPException, OSError, ValueError):
+            raise CentralAuthUnavailable("authorization_server_unavailable") from None
         if not expect_json and not raw:
             return {}
-        try:
-            parsed = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise CentralAuthUnavailable("authorization_server_invalid_response") from exc
-        if not isinstance(parsed, dict):
+        parsed = _response_object(raw)
+        if parsed.get("error") or parsed.get("ok") is False or parsed.get("success") is False:
             raise CentralAuthUnavailable("authorization_server_invalid_response")
         return parsed
 
@@ -256,8 +328,8 @@ class CentralOAuthClient:
         )
 
     def metadata(self) -> dict[str, Any]:
-        now = time.time()
         with self._metadata_lock:
+            now = time.monotonic()
             if self._metadata is not None and now < self._metadata_expires_at:
                 return dict(self._metadata)
             metadata = self._request(
@@ -275,9 +347,11 @@ class CentralOAuthClient:
             )
             issuer_origin = urlsplit(self.issuer)[:2]
             for name in (*required, "introspection_endpoint"):
-                endpoint = metadata.get(name)
-                parsed = urlsplit(str(endpoint or ""))
-                if parsed.scheme != "https" or parsed[:2] != issuer_origin:
+                try:
+                    parsed = _https_url(metadata.get(name, ""))
+                except ValueError:
+                    raise CentralAuthRejected("invalid_metadata_endpoint") from None
+                if parsed[:2] != issuer_origin:
                     raise CentralAuthRejected("invalid_metadata_endpoint")
             methods = metadata.get("code_challenge_methods_supported")
             if not isinstance(methods, list) or "S256" not in methods:
@@ -287,18 +361,20 @@ class CentralOAuthClient:
             return dict(metadata)
 
     def authorization_url(self, state: str, code_challenge: str) -> str:
-        endpoint = str(self.metadata()["authorization_endpoint"])
-        return endpoint + "?" + urlencode(
-            {
-                "response_type": "code",
-                "client_id": self.client_id,
-                "redirect_uri": self.redirect_uri,
-                "scope": " ".join(self.scopes),
-                "state": state,
-                "code_challenge": code_challenge,
-                "code_challenge_method": "S256",
-            }
-        )
+        endpoint = urlsplit(self.metadata()["authorization_endpoint"])
+        params = {
+            "response_type": "code",
+            "client_id": self.client_id,
+            "redirect_uri": self.redirect_uri,
+            "scope": " ".join(self.scopes),
+            "state": state,
+            "code_challenge": code_challenge,
+            "code_challenge_method": "S256",
+        }
+        if params.keys() & parse_qs(endpoint.query, keep_blank_values=True).keys():
+            raise CentralAuthRejected("duplicate_authorization_parameter")
+        query = "&".join(filter(None, (endpoint.query, urlencode(params))))
+        return endpoint._replace(query=query).geturl()
 
     def exchange_code(self, code: str, verifier: str) -> dict[str, Any]:
         response = self._request(
@@ -327,12 +403,20 @@ class CentralOAuthClient:
         return validate_token_response(response, set(self.scopes))
 
     def introspect(self, access_token: str) -> dict[str, Any]:
-        return self._request(
-            str(self.metadata()["introspection_endpoint"]),
+        try:
+            endpoint = self.metadata()["introspection_endpoint"]
+        except CentralAuthRejected:
+            # Discovery failures say nothing about an existing session.
+            raise CentralAuthUnavailable("authorization_server_invalid_metadata") from None
+        response = self._request(
+            endpoint,
             method="POST",
             payload={"issuer": self.issuer, "audience": self.audience},
             headers={"Authorization": f"Bearer {access_token}"},
         )
+        if not isinstance(response.get("active"), bool):
+            raise CentralAuthUnavailable("authorization_server_invalid_response")
+        return response
 
     def revoke(self, refresh_token: str) -> None:
         self._request(

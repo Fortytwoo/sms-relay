@@ -4,18 +4,21 @@ from __future__ import annotations
 import hashlib
 import imaplib
 import json
+import logging
 import re
+import smtplib
+import socket
 import sqlite3
 import ssl
-import smtplib
-from email.message import EmailMessage
 import threading
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from email import policy
-from email.parser import BytesParser
+from email.errors import MessageError
+from email.message import EmailMessage
+from email.parser import BytesHeaderParser, BytesParser
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from pathlib import Path
@@ -24,14 +27,20 @@ from typing import Callable
 
 MAX_MAIL_BYTES = 2 * 1024 * 1024
 BATCH_SIZE = 50
+# Even ten-digit UIDs and separators fit well below imaplib's response line limit.
+UID_WINDOW = 50_000
+SEARCHES_PER_POLL = 8
+_INVALID_TEXT = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
+_LOG = logging.getLogger(__name__)
 
 
 class MailboxLoginError(Exception):
-    """Provider rejected credentials or disabled IMAP; do not retain its response."""
+    """Provider rejected login; do not retain its response."""
 
 
 def normalize_address(value: str) -> str:
-    if len(value) > 320 or not re.fullmatch(r"[^\s@<>]+@[^\s@<>]+", value):
+    if (not isinstance(value, str) or len(value) > 320 or _INVALID_TEXT.search(value)
+            or not re.fullmatch(r'[^\s@<>,;:"\\()]+@[^\s@<>,;:"\\()]+', value)):
         raise ValueError("recipient must be a single email address")
     local, domain = value.rsplit("@", 1)
     return local + "@" + domain.lower()
@@ -84,6 +93,10 @@ def parse_accounts(records: object) -> list[MailAccount]:
             if set(record) - set(MailAccount.__dataclass_fields__):
                 raise ValueError
             values = dict(record)
+            for name, value in values.items():
+                if name not in {"port", "smtp_port"} and (
+                        not isinstance(value, str) or _INVALID_TEXT.search(value)):
+                    raise ValueError
             values["username"] = values.get("username") or values.get("address")
             if (isinstance(values.get("host"), str)
                     and values["host"].lower() == "imap.exmail.qq.com"
@@ -106,9 +119,7 @@ def parse_accounts(records: object) -> list[MailAccount]:
             # Use ASCII IMAP folder names (modified UTF-7 for non-ASCII folders).
             if not account.folder.isascii() or any(c in account.folder for c in '\r\n"\\'):
                 raise ValueError
-            if any(c in account.host + account.username for c in "\r\n"):
-                raise ValueError
-            if any(c in account.smtp_host + account.smtp_username for c in "\r\n"):
+            if re.search(r"[\s/@\\?#]", account.host + account.smtp_host):
                 raise ValueError
             values["address"] = normalize_address(account.address)
             accounts.append(MailAccount(**values))
@@ -122,22 +133,31 @@ def parse_accounts(records: object) -> list[MailAccount]:
         raise ValueError("invalid mailbox configuration; see docs/EMAIL.md") from None
 
 
+def _select_readonly(client, account: MailAccount) -> int:
+    try:
+        kind, _ = client.login(account.username, account.password)
+    except imaplib.IMAP4.abort:
+        # A dropped connection is not evidence that the password was rejected.
+        raise imaplib.IMAP4.error("login_interrupted") from None
+    except imaplib.IMAP4.error:
+        raise MailboxLoginError("mailbox_auth_failed") from None
+    if kind != "OK":
+        raise MailboxLoginError("mailbox_auth_failed")
+    kind, data = client.select('"' + account.folder + '"', readonly=True)
+    if kind != "OK" or not data or not isinstance(data[0], bytes) or not data[0].isdigit():
+        raise imaplib.IMAP4.error("select_failed")
+    return int(data[0])
+
+
 def test_receive(account: MailAccount, *, client_factory=imaplib.IMAP4_SSL) -> None:
     client = client_factory(account.host, account.port,
                             ssl_context=ssl.create_default_context(), timeout=15)
     try:
-        try:
-            kind, _ = client.login(account.username, account.password)
-            if kind != "OK":
-                raise imaplib.IMAP4.error("login_failed")
-        except imaplib.IMAP4.error:
-            raise MailboxLoginError("mailbox_auth_failed") from None
-        kind, data = client.select('"' + account.folder + '"', readonly=True)
-        if kind != "OK":
-            raise imaplib.IMAP4.error("select_failed")
-        if data and data[0].isdigit() and int(data[0]) > 0:
-            kind, _ = client.fetch(data[0].decode("ascii"), "(BODY.PEEK[HEADER.FIELDS (SUBJECT)])")
-            if kind != "OK":
+        count = _select_readonly(client, account)
+        if count:
+            kind, data = client.fetch(str(count), "(BODY.PEEK[HEADER.FIELDS (SUBJECT)])")
+            if kind != "OK" or not any(isinstance(part, tuple) and len(part) == 2 and isinstance(part[1], bytes)
+                                       for part in data or ()):
                 raise imaplib.IMAP4.error("fetch_failed")
     finally:
         try:
@@ -146,10 +166,22 @@ def test_receive(account: MailAccount, *, client_factory=imaplib.IMAP4_SSL) -> N
             pass
 
 
+def smtp_can_reuse_password(account: MailAccount) -> bool:
+    """Only the matching, implicit-TLS Exmail pair shares credentials by default."""
+    return (account.host.isascii() and account.smtp_host.isascii()
+            and account.host.lower() == "imap.exmail.qq.com" and account.port == 993
+            and account.smtp_host.lower() == "smtp.exmail.qq.com"
+            and account.smtp_port == 465 and account.smtp_security == "ssl"
+            and (account.smtp_username or account.username) == account.username)
+
+
 def test_send(account: MailAccount, *, ssl_factory=smtplib.SMTP_SSL,
               starttls_factory=smtplib.SMTP) -> None:
-    if not account.smtp_host:
+    if not account.smtp_host or account.smtp_security not in {"ssl", "starttls"}:
         raise ValueError("smtp_not_configured")
+    if not account.smtp_password and not smtp_can_reuse_password(account):
+        raise MailboxLoginError("smtp_password_required")
+    address = normalize_address(account.address)
     context = ssl.create_default_context()
     if account.smtp_security == "ssl":
         client = ssl_factory(account.smtp_host, account.smtp_port, context=context, timeout=15)
@@ -160,14 +192,21 @@ def test_send(account: MailAccount, *, ssl_factory=smtplib.SMTP_SSL,
             client.ehlo()
             client.starttls(context=context)
             client.ehlo()
-        client.login(account.smtp_username or account.username,
-                     account.smtp_password or account.password)
+        try:
+            client.login(account.smtp_username or account.username,
+                         account.smtp_password or account.password)
+        except smtplib.SMTPAuthenticationError as exc:
+            if 400 <= exc.smtp_code < 500:
+                raise smtplib.SMTPException("login_interrupted") from None
+            raise MailboxLoginError("mailbox_auth_failed") from None
         mail = EmailMessage()
-        mail["From"] = account.address
-        mail["To"] = account.address
+        mail["From"] = address
+        mail["To"] = address
         mail["Subject"] = "SMS Relay mailbox connection test"
         mail.set_content("This is a connection test sent from SMS Relay.")
-        client.send_message(mail)
+        refused = client.send_message(mail, from_addr=address, to_addrs=[address])
+        if refused:
+            raise smtplib.SMTPException("send_refused")
     finally:
         try:
             client.quit()
@@ -198,31 +237,68 @@ class _HTMLText(HTMLParser):
             self.parts.append(data)
 
 
+class _IncomingMessage(EmailMessage):
+    def is_attachment(self) -> bool:
+        # Forwarders sometimes label a named file "inline" or omit its disposition.
+        return super().is_attachment() or self.get_filename() is not None
+
+
+def _truncate(text: str, limit: int) -> str:
+    # Cutting through a token could turn a partial code into a different valid code.
+    if len(text) > limit and text[limit].isascii() and text[limit].isalnum():
+        partial = re.search(r"(?<![A-Za-z0-9])[A-Za-z0-9]{1,32}\Z", text[:limit])
+        if partial:
+            limit = partial.start()
+    return text[:limit].rstrip()
+
+
+def _body_text(mail: EmailMessage) -> str:
+    for subtype in ("plain", "html"):
+        part = mail.get_body(preferencelist=(subtype,))
+        if part is None:
+            continue
+        try:
+            content = part.get_content()
+        except (LookupError, ValueError):
+            content = (part.get_payload(decode=True) or b"").decode("utf-8", errors="replace")
+        if subtype == "html":
+            parser = _HTMLText()
+            parser.feed(content)
+            parser.close()
+            content = "".join(parser.parts)
+        content = _truncate(content.strip(), 32768)
+        if content:
+            return content
+    return ""
+
+
+def _header(mail: EmailMessage, name: str) -> str:
+    try:
+        return str(mail.get(name, "")).strip()
+    except (MessageError, ValueError, LookupError, RecursionError):
+        return ""
+
+
 def parse_email(raw: bytes, account: MailAccount, source_id: str) -> dict[str, str]:
     if len(raw) > MAX_MAIL_BYTES:
         raise ValueError("mail_too_large")
-    mail = BytesParser(policy=policy.default).parsebytes(raw)
-    part = mail.get_body(preferencelist=("plain", "html"))
-    content = ""
-    if part is not None:
-        try:
-            content = part.get_content()
-        except (LookupError, UnicodeError):
-            content = (part.get_payload(decode=True) or b"").decode("utf-8", errors="replace")
-        if part.get_content_type() == "text/html":
-            parser = _HTMLText()
-            parser.feed(content)
-            content = "".join(parser.parts)
-    subject = str(mail.get("Subject", ""))
+    try:
+        mail = BytesParser(_class=_IncomingMessage, policy=policy.default).parsebytes(raw)
+        content = _body_text(mail)
+    except (MessageError, ValueError, LookupError, RecursionError):
+        # A malformed MIME tree must not hold later UIDs behind the same message.
+        mail = BytesHeaderParser(policy=policy.default).parsebytes(raw)
+        content = ""
+    subject = _truncate(_header(mail, "Subject"), 2048)
     timestamp = ""
     try:
-        timestamp = parsedate_to_datetime(str(mail.get("Date", ""))).isoformat()
+        timestamp = parsedate_to_datetime(_header(mail, "Date")).isoformat()
     except (TypeError, ValueError, OverflowError):
         pass
     # Keep original code case. Attachments and HTML are never persisted/rendered.
-    return {"type": "email", "from": str(mail.get("From", ""))[:512],
-            "recipient": account.address, "subject": subject[:2048],
-            "content": content.strip()[:32768] or ("[无文本正文]" if not subject else ""),
+    return {"type": "email", "from": _header(mail, "From")[:512],
+            "recipient": account.address, "subject": subject,
+            "content": content or ("[无文本正文]" if not subject else ""),
             "received_at": timestamp, "source_message_id": source_id}
 
 
@@ -240,10 +316,12 @@ def _db(path: str):
 class MailReceiver:
     def __init__(self, db_path: str, accounts: list[MailAccount], ingest: Callable,
                  *, client_factory=imaplib.IMAP4_SSL):
-        self.db_path, self.accounts, self.ingest = db_path, accounts, ingest
+        self.db_path, self.accounts, self.ingest = db_path, list(accounts), ingest
         self.client_factory = client_factory
         self.accounts_lock = threading.RLock()
         self.stop = threading.Event()
+        self._changed = threading.Event()
+        self._client = None
         self.thread: threading.Thread | None = None
         with _db(db_path) as connection:
             connection.execute("""CREATE TABLE IF NOT EXISTS mailbox_state (
@@ -269,11 +347,19 @@ class MailReceiver:
                          "SELECT last_success_at, last_error, skipped_count, next_retry_at FROM mailbox_state WHERE state_key = ?",
                          (a.state_key,)).fetchone())} for a in self.accounts]
 
+    def _active(self, account: MailAccount) -> bool:
+        # Each immutable account object identifies one uninterrupted configuration.
+        with self.accounts_lock:
+            return not self.stop.is_set() and any(a is account for a in self.accounts)
+
     def _update(self, account: MailAccount, **values):
-        with _db(self.db_path) as connection:
-            connection.execute("UPDATE mailbox_state SET " +
-                               ", ".join(name + " = ?" for name in values) + " WHERE state_key = ?",
-                               [*values.values(), account.state_key])
+        with self.accounts_lock:
+            if not self._active(account):
+                return
+            with _db(self.db_path) as connection:
+                connection.execute("UPDATE mailbox_state SET " +
+                                   ", ".join(name + " = ?" for name in values) + " WHERE state_key = ?",
+                                   [*values.values(), account.state_key])
 
     @staticmethod
     def _ok(response):
@@ -285,62 +371,117 @@ class MailReceiver:
     @staticmethod
     def _number(client, name):
         _, values = client.response(name)
-        if not values or not values[0] or not values[0].isdigit():
+        if (not values or not values[0] or not values[0].isdigit()
+                or not 1 <= int(values[0]) <= 0xffffffff):
             raise imaplib.IMAP4.error("missing_mailbox_identity")
         return int(values[0])
 
+    def _search(self, client, first: int, last: int) -> list[int]:
+        result = self._ok(client.uid("search", None, "UID", f"{first}:{last}"))
+        # Only an explicit empty SEARCH result confirms a gap. Do not checkpoint
+        # an absent, malformed, or out-of-window server response.
+        if not result or len(result) != 1 or not isinstance(result[0], bytes):
+            raise imaplib.IMAP4.error("mail_search_missing")
+        tokens = result[0].split()
+        if any(not uid.isdigit() or not first <= int(uid) <= last for uid in tokens):
+            raise imaplib.IMAP4.error("mail_search_invalid")
+        return sorted({int(uid) for uid in tokens})
+
+    def _fetch(self, client, uid: int) -> bytes | None:
+        response = self._ok(client.uid("fetch", str(uid),
+            f"(UID RFC822.SIZE BODY.PEEK[]<0.{MAX_MAIL_BYTES + 1}>)"))
+        parts = [(index, part) for index, part in enumerate(response) if isinstance(part, tuple)]
+        if len(parts) != 1:
+            # Expunged between SEARCH and FETCH, or an ambiguous response. Retry safely.
+            raise imaplib.IMAP4.error("mail_missing")
+        index, (metadata, raw) = parts[0]
+        if not isinstance(metadata, bytes) or not isinstance(raw, bytes):
+            raise imaplib.IMAP4.error("mail_literal_invalid")
+        # IMAP servers can put UID or SIZE after the body literal.
+        if index + 1 < len(response) and isinstance(response[index + 1], bytes):
+            metadata += b" " + response[index + 1]
+        identity = re.findall(rb"\bUID\s+(\d+)\b", metadata, re.IGNORECASE)
+        size = re.search(rb"\bRFC822\.SIZE\s+(\d+)\b", metadata, re.IGNORECASE)
+        origin = re.search(rb"\bBODY\[\]<(\d+)>", metadata, re.IGNORECASE)
+        if (len(identity) != 1 or int(identity[0]) != uid or size is None
+                or (origin and int(origin[1]) != 0)):
+            raise imaplib.IMAP4.error("mail_metadata_invalid")
+        if int(size[1]) > MAX_MAIL_BYTES or len(raw) > MAX_MAIL_BYTES:
+            return None
+        # Tencent may understate RFC822.SIZE (e.g. 7761 vs 7763 bytes).
+        # Both sizes are bounded above. Only a shorter literal indicates truncation.
+        if len(raw) < int(size[1]):
+            raise imaplib.IMAP4.error("mail_truncated")
+        return raw
+
     def poll_account(self, account: MailAccount):
+        with self.accounts_lock:
+            # Resolve equivalent caller values to the current immutable snapshot.
+            account = next((a for a in self.accounts if a == account), None)
+            if account is None or self.stop.is_set():
+                return
+        with _db(self.db_path) as connection:
+            state = connection.execute("SELECT * FROM mailbox_state WHERE state_key = ?",
+                                       (account.state_key,)).fetchone()
+        if state["last_error"] == "uidvalidity_changed":
+            return
         client = self.client_factory(account.host, account.port,
                                      ssl_context=ssl.create_default_context(), timeout=15)
         try:
-            try:
-                self._ok(client.login(account.username, account.password))
-            except imaplib.IMAP4.error:
-                raise MailboxLoginError("mailbox_auth_failed") from None
-            self._ok(client.select('"' + account.folder + '"', readonly=True))
+            with self.accounts_lock:
+                if not self._active(account):
+                    return
+                self._client = client
+            _select_readonly(client, account)
             validity = str(self._number(client, "UIDVALIDITY"))
-            next_uid = self._number(client, "UIDNEXT")
-            with _db(self.db_path) as connection:
-                state = dict(connection.execute("SELECT * FROM mailbox_state WHERE state_key = ?",
-                                                (account.state_key,)).fetchone())
             if state["uidvalidity"] and state["uidvalidity"] != validity:
                 # Do not silently replay historical codes after a mailbox rebuild.
-                self._update(account, last_error="uidvalidity_changed")
+                self._update(account, last_error="uidvalidity_changed", next_retry_at=0)
                 return
+            next_uid = self._number(client, "UIDNEXT")
             last_uid = state["last_uid"]
+            if next_uid <= last_uid:
+                raise imaplib.IMAP4.error("mailbox_uidnext_regressed")
             if not state["uidvalidity"]:
                 last_uid = next_uid - 1 if account.start_from == "latest" else 0
                 self._update(account, uidvalidity=validity, last_uid=last_uid)
-            result = self._ok(client.uid("search", None, "UID", f"{last_uid + 1}:*"))
-            # IMAP n:* can return the current maximum even when it is below n.
-            uids = sorted({int(uid) for uid in (result[0] or b"").split() if int(uid) > last_uid})
             skipped = state["skipped_count"]
-            for uid in uids[:BATCH_SIZE]:
-                if self.stop.is_set():
+            remaining = BATCH_SIZE
+            # UIDNEXT is a fixed exclusive bound for this SELECT. Arrivals after
+            # that snapshot belong to the next poll, including a newly empty folder.
+            for _ in range(SEARCHES_PER_POLL):
+                if last_uid >= next_uid - 1 or not remaining:
+                    break
+                if not self._active(account):
                     return
-                response = self._ok(client.uid("fetch", str(uid),
-                    f"(UID RFC822.SIZE BODY.PEEK[]<0.{MAX_MAIL_BYTES + 1}>)"))
-                parts = [part for part in response if isinstance(part, tuple)]
-                if not parts:
-                    # It may have been expunged between SEARCH and FETCH. Retry next poll.
-                    raise imaplib.IMAP4.error("mail_missing")
-                metadata, raw = parts[0]
-                size = re.search(rb"RFC822.SIZE (\d+)", metadata, re.IGNORECASE)
-                if size is None:
-                    raise imaplib.IMAP4.error("mail_size_missing")
-                if int(size[1]) > MAX_MAIL_BYTES or len(raw) > MAX_MAIL_BYTES:
-                    skipped += 1
-                    self._update(account, last_uid=uid, skipped_count=skipped)
-                    continue
-                # Tencent may understate RFC822.SIZE (e.g. 7761 vs 7763 bytes).
-                # Extra returned bytes are not truncation; both sizes are already
-                # bounded above. Still reject incomplete partial FETCH responses.
-                if len(raw) < int(size[1]):
-                    raise imaplib.IMAP4.error("mail_truncated")
-                source_id = f"imap:{account.state_key}:{validity}:{uid}"
-                self.ingest(parse_email(raw, account, source_id))
-                # Crash between commit and cursor update is safe: ingestion deduplicates.
-                self._update(account, last_uid=uid)
+                end = min(last_uid + UID_WINDOW, next_uid - 1)
+                uids = self._search(client, last_uid + 1, end)
+                batch = uids[:remaining]
+                for uid in batch:
+                    if not self._active(account):
+                        return
+                    raw = self._fetch(client, uid)
+                    if raw is None:
+                        skipped += 1
+                        self._update(account, last_uid=uid, skipped_count=skipped)
+                    else:
+                        source_id = f"imap:{account.state_key}:{validity}:{uid}"
+                        payload = parse_email(raw, account, source_id)
+                        with self.accounts_lock:
+                            if not self._active(account):
+                                return
+                            self.ingest(payload)
+                            # Crash before checkpoint is safe: ingestion deduplicates.
+                            self._update(account, last_uid=uid)
+                    last_uid = uid
+                remaining -= len(batch)
+                if len(batch) < len(uids):
+                    break
+                if last_uid < end:
+                    # Every UID returned for this window was handled, including
+                    # the case where SEARCH explicitly confirmed an empty range.
+                    self._update(account, last_uid=end)
+                    last_uid = end
             self._update(account, last_success_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
                          last_error="", next_retry_at=0, consecutive_failures=0)
         finally:
@@ -348,26 +489,38 @@ class MailReceiver:
                 client.logout()
             except Exception:
                 pass
+            with self.accounts_lock:
+                if self._client is client:
+                    self._client = None
 
     def poll_once(self):
-        for index, account in enumerate(list(self.accounts)):
+        with self.accounts_lock:
+            accounts = tuple(self.accounts)
+        for index, account in enumerate(accounts):
             if self.stop.is_set():
                 return
-            with self.accounts_lock:
-                if account not in self.accounts:
+            if not self._active(account):
+                continue
+            try:
+                if not self._poll_one(account):
                     continue
-                self._poll_one(account)
-            if index + 1 < len(self.accounts):
+            except sqlite3.Error:
+                # Storage failures can also occur before the poll or while
+                # recording a retry. Keep other accounts and future rounds alive.
+                _LOG.warning("mailbox_state_unavailable")
+            if index + 1 < len(accounts):
                 self.stop.wait(5)
 
-    def _poll_one(self, account):
+    def _poll_one(self, account: MailAccount) -> bool:
         with _db(self.db_path) as connection:
             retry = connection.execute(
-                "SELECT next_retry_at, consecutive_failures FROM mailbox_state WHERE state_key = ?",
+                "SELECT next_retry_at, consecutive_failures, last_error FROM mailbox_state WHERE state_key = ?",
                 (account.state_key,),
             ).fetchone()
-        if retry["next_retry_at"] > time.time():
-            return
+        if retry is None:
+            raise sqlite3.DatabaseError("mailbox_state_missing")
+        if retry["next_retry_at"] > time.time() or retry["last_error"] == "uidvalidity_changed":
+            return False
         try:
             self.poll_account(account)
         except Exception as exc:
@@ -377,30 +530,54 @@ class MailReceiver:
             self._update(account, last_error="mailbox_auth_failed" if auth_failure else "mailbox_sync_failed",
                          next_retry_at=int(time.time()) + delay,
                          consecutive_failures=retry["consecutive_failures"] + 1)
+        return True
 
     def replace_accounts(self, accounts: list[MailAccount]):
-        with self.accounts_lock, _db(self.db_path) as connection:
+        with self.accounts_lock:
             previous = {account.state_key: account for account in self.accounts}
-            for account in accounts:
-                connection.execute("INSERT OR IGNORE INTO mailbox_state(state_key) VALUES (?)",
-                                   (account.state_key,))
-                old = previous.get(account.state_key)
-                if old and old.password != account.password:
-                    connection.execute("""UPDATE mailbox_state
-                        SET last_error = '', next_retry_at = 0, consecutive_failures = 0
-                        WHERE state_key = ?""", (account.state_key,))
-            self.accounts = list(accounts)
+            updated = []
+            with _db(self.db_path) as connection:
+                for account in accounts:
+                    connection.execute("INSERT OR IGNORE INTO mailbox_state(state_key) VALUES (?)",
+                                       (account.state_key,))
+                    old = previous.get(account.state_key)
+                    if old and old.password != account.password:
+                        connection.execute("""UPDATE mailbox_state
+                            SET last_error = '', next_retry_at = 0, consecutive_failures = 0
+                            WHERE state_key = ? AND last_error != 'uidvalidity_changed'""", (account.state_key,))
+                    updated.append(old if old == account else replace(account))
+            # Publish only after COMMIT, preserving in-flight work on unaffected
+            # accounts and invalidating even a deletion followed by a re-add.
+            if updated != self.accounts:
+                self.accounts = updated
+                self._changed.set()
 
     def _loop(self):
         while not self.stop.is_set():
+            self._changed.clear()
             self.poll_once()
-            self.stop.wait(30)
+            if self.stop.is_set():
+                return
+            completed = time.monotonic()
+            if self._changed.wait(30):
+                self.stop.wait(max(0, 5 - (time.monotonic() - completed)))
 
     def start(self):
-        self.thread = threading.Thread(target=self._loop, name="mailbox-receiver", daemon=True)
-        self.thread.start()
+        with self.accounts_lock:
+            if self.stop.is_set() or (self.thread and self.thread.is_alive()):
+                return
+            self.thread = threading.Thread(target=self._loop, name="mailbox-receiver", daemon=True)
+            self.thread.start()
 
     def close(self):
         self.stop.set()
-        if self.thread:
+        self._changed.set()
+        with self.accounts_lock:
+            client = self._client
+        if client is not None:
+            try:
+                client.socket().shutdown(socket.SHUT_RDWR)
+            except (AttributeError, OSError):
+                pass
+        if self.thread and self.thread is not threading.current_thread():
             self.thread.join(timeout=20)

@@ -20,7 +20,18 @@ browser must only receive an opaque host-only `Secure`, `HttpOnly`,
 server-side SQLite session store. Treat that database as credential material.
 
 Protected requests fail closed when introspection is inactive, malformed, or
-unavailable. Refresh is serialized per service process and rotating refresh
+unavailable. Refresh and logout are serialized per session within the process. Rotating refresh
 handles are replaced atomically. Application logout revokes the central refresh
 grant before deleting the local session. Optional Feishu bot credentials are
 only for group notifications and must never be reused for browser login.
+
+Store mailbox files privately. Blank credential fields are reused only for an
+unchanged login destination. Custom SMTP connections require an independent
+password. Treat existing logs, database backups and historical notification
+errors as sensitive even after upgrading.
+
+Keep the Android release signing identity outside source control. Rotate the
+passwords from older build scripts and verify the certificate fingerprint
+independently before upgrading devices. A test-signed APK cannot replace an
+existing release installation. Pending messages follow the configured endpoint
+when it changes. Check the queue and destination before rotating an endpoint.
