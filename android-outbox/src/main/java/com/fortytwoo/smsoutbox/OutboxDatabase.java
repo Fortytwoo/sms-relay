@@ -121,9 +121,12 @@ final class OutboxDatabase extends SQLiteOpenHelper {
         // SQLiteOpenHelper wraps the upgrade in one transaction. The original
         // wall time was never saved by v1. Freeze it once in the upgrade zone.
         db.execSQL("ALTER TABLE outbox ADD COLUMN source_received_at TEXT NOT NULL DEFAULT ''");
+        // Keep the two fixed rejection codes so a new key can release their
+        // backoff. Other v1 errors may contain private exception messages.
         db.execSQL("UPDATE outbox SET source_received_at = COALESCE("
                 + "strftime('%Y-%m-%d %H:%M:%S', received_at_ms / 1000, 'unixepoch', 'localtime'),"
-                + "CAST(received_at_ms AS TEXT)), last_error = '' WHERE state = 'pending'");
+                + "CAST(received_at_ms AS TEXT)), last_error = CASE WHEN " + AUTH_REJECTED
+                + " THEN last_error ELSE '' END WHERE state = 'pending'");
         db.update("outbox", clearedPayload(), "state = 'delivered'", new String[0]);
     }
 

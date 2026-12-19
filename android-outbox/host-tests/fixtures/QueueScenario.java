@@ -79,8 +79,11 @@ public final class QueueScenario {
         sql.execSQL("CREATE INDEX idx_outbox_due ON outbox(state,next_attempt_at_ms,sms_id)");
         sql.execSQL("INSERT INTO metadata VALUES('last_scanned_sms_id','41')");
         sql.execSQL("INSERT INTO outbox VALUES"
-                + "(1,-1,1704067200123,'s','pending body',3,'sim','pending',4,5000,'old',1,0),"
-                + "(2,41,1704067200123,'s','old body',3,'sim','delivered',1,0,'',1,2)");
+                + "(1,-1,1704067200123,'s','pending body',3,'sim','pending',4,5000,'IOException: detail',1,0),"
+                + "(2,41,1704067200123,'s','old body',3,'sim','delivered',1,0,'',1,2),"
+                + "(3,39,1704067200123,'s','auth one',3,'sim','pending',6,21600000,'http_401',1,0),"
+                + "(4,40,1704067200123,'s','auth two',3,'sim','pending',7,21600000,'http_403',1,0),"
+                + "(5,38,1704067200123,'s','network',3,'sim','pending',3,10000,'http_503',1,0)");
         sql.beginTransaction();
         try {
             db.onUpgrade(sql, 1, 2);
@@ -89,11 +92,25 @@ public final class QueueScenario {
             sql.endTransaction();
         }
         check(db.state().afterId == 41 && db.state().canScan(), "legacy cursor lost");
-        check(db.stats().pending == 1 && db.stats().delivered == 1, "legacy rows lost");
+        check(db.stats().pending == 4 && db.stats().delivered == 1, "legacy rows lost");
+        check(db.stats().authorizationFailed, "upgrade discarded the pending authorization warning");
+        try (Cursor rows = sql.query("outbox", new String[]{"COUNT(*)"},
+                "last_error NOT IN ('', 'http_401', 'http_403')", null, null, null, null)) {
+            check(rows.moveToFirst() && rows.getInt(0) == 0, "upgrade retained old error details");
+        }
         check(db.due(4999, 2, "").isEmpty(), "backoff lost on upgrade");
         OutboxDatabase.PendingItem item = db.due(5000, 2, "").get(0);
         check(item.attempts == 4 && item.message.smsId == -1 && item.message.content.equals("pending body")
                 && item.message.sourceReceivedAt.length() == 19, "migration damaged broadcast");
+        db.configure("https://test.invalid", "new-key", null, 0);
+        String generation = db.state().generation;
+        List<OutboxDatabase.PendingItem> due = db.due(0, 10, generation);
+        check(due.size() == 2 && due.get(0).message.smsId == 39 && due.get(1).message.smsId == 40,
+                "new credentials should unblock only the two rejected items");
+        check(due.get(0).attempts == 6 && due.get(1).attempts == 7 && !db.stats().authorizationFailed,
+                "rotation lost retry history or retained a stale warning");
+        check(db.due(5000, 10, generation).size() == 3 && db.due(10000, 10, generation).size() == 4,
+                "unrelated retry deadlines changed");
         verifyTombstone(sql);
     }
 
